@@ -10,7 +10,7 @@ Interview basis (2026-11-29): `backend/app/api/routes/`, the repo's harness `fas
 ## Red lines
 
 - hr-certflow holds HR certificate PII: synthetic data only. Never aim a run at a real database, a promoted environment, or a shell holding real credentials; do not `source .env`.
-- `scripts/verify.py` forces a sentinel environment before importing `app` (`APP_ENV=local`, `AUTH_REQUIRED=false`, no SDK, no auto-create, `DATABASE_URL`/`REDIS_URL` → closed port `127.0.0.1:1`, S3/Dify/webhook/SMTP empty). Inherited values are overridden; only names are reported. `db-sentinel-guard` proves a DB-backed route fails closed (500).
+- `scripts/verify.py` forces a sentinel environment before importing `app` (`APP_ENV=local`, `AUTH_REQUIRED=false`, no SDK, no auto-create, `DATABASE_URL`/`REDIS_URL` → closed port `127.0.0.1:1`, S3/Dify/webhook/SMTP empty). Inherited values are overridden; only names are reported. `db-sentinel-guard` proves a DB-backed route fails closed (in-process only; socket mode marks it SKIP because a generic 500 has no visible cause).
 - pytest DB cases `TRUNCATE` tables in whatever `DATABASE_URL` points to: run pytest with it unset (they skip) or on a throwaway DB. Inherited `CI=true` turns the 8 helm-render skips into failures without helm.
 - No secrets, tokens, signed URLs or personal data in evidence.
 

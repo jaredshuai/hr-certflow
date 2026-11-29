@@ -61,7 +61,10 @@ def apply_safe_env() -> list[str]:
 
 
 def loopback_base_url(value: str) -> str:
-    """Socket mode may only talk to a local instance, and the URL is copied into evidence: no userinfo/query/fragment."""
+    """Socket mode may only talk to a local instance, and the URL is copied into evidence: no userinfo/query/fragment.
+
+    The rejected value is deliberately not echoed, so a mistyped credential or token cannot reach stderr/CI logs.
+    """
     parts = urlsplit(value)
     if (
         parts.scheme != "http"
@@ -73,8 +76,7 @@ def loopback_base_url(value: str) -> str:
         or parts.fragment
     ):
         raise argparse.ArgumentTypeError(
-            "must be a bare http loopback URL without credentials, query or fragment, "
-            f"such as http://127.0.0.1:18463, got {value!r}"
+            "must be a bare http loopback URL without credentials, query or fragment, such as http://127.0.0.1:18463"
         )
     return value.rstrip("/")
 
@@ -210,17 +212,17 @@ def bom_header(r, header: str) -> bool:
 
 
 def sentinel_refused(r) -> bool:
-    # In-process the root cause is visible and must be a connection failure to the closed sentinel; socket mode only
-    # sees the 500. Linux says "refused"; Windows may report "connection timeout" for the same closed port.
+    # Only used in-process, where the app exception is visible and must be a connection failure to the closed
+    # sentinel. Linux says "refused"; Windows may report "connection timeout" for the same closed port.
     error = (getattr(r, "error", None) or "").lower()
-    return ok(r, 500) and (not error or any(k in error for k in ("refused", "connection timeout", "could not connect")))
+    return ok(r, 500) and any(k in error for k in ("refused", "connection timeout", "could not connect"))
 
 
-def step(sid: str, method: str, path: str, request: dict, checks: list) -> tuple:
-    return sid, method, path, request, checks
+def step(sid: str, method: str, path: str, request: dict, checks: list, in_process_only: bool = False) -> tuple:
+    return sid, method, path, request, checks, in_process_only
 
 
-# feature -> [(step-id, METHOD, path, request kwargs, [(check name, predicate(response))])]
+# feature -> [(step-id, METHOD, path, request kwargs, [(check name, predicate(response))], in-process-only)]
 FEATURES = {
     "service-health-and-identity": [
         step("probe-exact", "GET", "/_internal/healthz", {}, [
@@ -238,7 +240,7 @@ FEATURES = {
         ]),
         step("db-sentinel-guard", "GET", "/api/v1/employees", {}, [
             ("500: DB-backed route stops at the sentinel (127.0.0.1:1)", sentinel_refused),
-        ]),
+        ], in_process_only=True),
     ],
     "master-data-import-validation": [
         step("employee-template", "GET", "/api/v1/employees/import-template.csv", {}, [
@@ -364,11 +366,16 @@ def drive(base_url: str | None, features: list[str]) -> int:
         with app_client(base_url) as (client, transport):
             for fid in features:
                 steps = []
-                for sid, method, path, kwargs, checks in FEATURES[fid]:
+                for sid, method, path, kwargs, checks, in_process_only in FEATURES[fid]:
                     r = call(client, method, path, kwargs, in_process)
-                    results = [{"check": name, "passed": bool(pred(r))} for name, pred in checks]
-                    status = "PASS" if all(c["passed"] for c in results) else "FAIL"
-                    failed |= status == "FAIL"
+                    if in_process_only and not in_process:
+                        # A generic socket 500 has no visible cause; do not count it as proof of the sentinel.
+                        results = [{"check": "skipped: sentinel cause is only observable in-process", "passed": None}]
+                        status = "SKIP"
+                    else:
+                        results = [{"check": name, "passed": bool(pred(r))} for name, pred in checks]
+                        status = "PASS" if all(c["passed"] for c in results) else "FAIL"
+                        failed |= status == "FAIL"
                     steps.append(
                         {
                             "step": sid,
