@@ -38,7 +38,9 @@ unified-mutation-report.json
 # Local agent/editor artifacts
 .agent/
 .agent-jobs/
-.agents/
+# .agents/ holds local agent state, except project-local skills which are shared on purpose.
+.agents/*
+!.agents/skills/
 .ace-tool/
 .claude/
 .cline/
