@@ -347,7 +347,7 @@ class name):
 > 四类工具各司其职、不可替代：`fast_context` 管"概念在哪"、`codegraph`
 > 管"谁调谁"、`codebase-memory` 管"静态指标 + 全景"、`rg` 兜底文本/计数/特殊符号。
 
-<!-- lazypack:start block=resident-discipline src=DECISIONS.md@0.7.0 gen=cee4751c0d95793d input=14903eedf00715ce fp=0e8a8af3a42d2b9e -->
+<!-- lazypack:start block=resident-discipline src=DECISIONS.md@0.7.0 gen=cee4751c0d95793d input=290a304bd63169bf fp=0e8a8af3a42d2b9e -->
 ## 工程纪律指针 (lazypack-discipline)
 
 > 派生自 lazypack-discipline 固定层 DECISIONS.md@0.7.0（依据 lazypack-setup 内置快照编译，来源内容标识: 6f537b1ef390cbbfa9cea245fc615cb5f727fe2b；离线事实源查阅 lazypack-setup/references/DECISIONS.md）。本段为受管托管区，请勿手工破坏标记行。

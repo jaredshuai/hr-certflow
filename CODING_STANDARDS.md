@@ -1,4 +1,4 @@
-<!-- lazypack:start block=coding-standards src=DECISIONS.md@0.7.0 gen=cee4751c0d95793d input=44cfdcd6b3e3f368 fp=538b79263891824f -->
+<!-- lazypack:start block=coding-standards src=DECISIONS.md@0.7.0 gen=cee4751c0d95793d input=138ed50eca62cedc fp=538b79263891824f -->
 # 编码标准与质量门禁 (CODING_STANDARDS)
 
 > 派生自 lazypack-discipline 固定层 DECISIONS.md@0.7.0（依据 lazypack-setup 内置快照编译，来源内容标识: 6f537b1ef390cbbfa9cea245fc615cb5f727fe2b；离线事实源查阅 lazypack-setup/references/DECISIONS.md）§6。
@@ -42,7 +42,7 @@
 | 镜像 | `docker build`（API / Web） | — | ✗ | ✓ |
 | 变异测试 | mutmut 2.x | 文档记载约 4.5 分钟 | ✗ | ✓ 仅夜跑，不进 PR 门禁 |
 
-「条件运行」= 仅当暂存区含 `frontend/` 改动且本机已安装 `frontend/node_modules` 时运行（type-check 另需 `frontend/src/.umi`）；否则打印 skipped 及原因，不失败。hook 里的前端命令用 `npm --prefix frontend run <script>` 适配工作目录（已适配，非逐字原样）。无前端改动时 hook 约 0.2 s；有前端改动时约 3.5 s。
+「条件运行」= 仅当暂存区含 `frontend/` 改动且本机已安装 `frontend/node_modules` 时运行（type-check 另需 `frontend/src/.umi`）；否则打印 skipped 及原因，不失败。hook 里的前端命令用 `npm --prefix frontend run <script>` 适配工作目录（已适配，非逐字原样）。无前端改动时 hook 约 0.2 s；有前端改动时约 3.5 s。条件不满足时槽位命令打印 `[hr-certflow] … skipped` 后以 0 退出，模板随后仍会打印 `✅ … check passed`——该行只表示槽位命令退出 0，不代表前端检查运行过，以 skipped 行为准（模板受管，无法在槽内改报 skipped）。
 
 **后端 pytest 未接入本地 hook（如实说明）**：全量 7.4–7.8 s，约为其余门禁总和的两倍；且结果依赖环境——无 `DATABASE_URL` 时 86 个 DB 用例 skip，无 helm CLI 时 8 个 Helm 渲染用例 skip，shell 继承 `CI=true` 而本机没有 helm 时这 8 个用例直接失败。DB 用例的 fixture 会清理目标库的表，把全量测试隐式跑在提交钩子里有误伤共享库的风险。hook 里的绿灯会造成虚假覆盖感，因此留在 CI，并要求推送前手动执行一次。接入本地 hook 须另开实施票并先解决上述环境依赖。
 

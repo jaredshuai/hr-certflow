@@ -1,4 +1,4 @@
-<!-- lazypack:start block=release-discipline src=DECISIONS.md@0.7.0 gen=cee4751c0d95793d input=44cfdcd6b3e3f368 fp=7b484666e98fd769 -->
+<!-- lazypack:start block=release-discipline src=DECISIONS.md@0.7.0 gen=cee4751c0d95793d input=138ed50eca62cedc fp=7b484666e98fd769 -->
 # 发版与提交纪律 (RELEASE)
 
 > 派生自 lazypack-discipline 固定层 DECISIONS.md@0.7.0（依据 lazypack-setup 内置快照编译，来源内容标识: 6f537b1ef390cbbfa9cea245fc615cb5f727fe2b；离线事实源查阅 lazypack-setup/references/DECISIONS.md）§5。
@@ -48,9 +48,9 @@
 
 ### 2.3 版本标签与发版完成认定
 
-- **标签由谁打**：仓库当前没有任何 git 版本标签，日常路径的镜像 tag 由 `release.yml` 按 SHA 生成。`release.yml` 同时监听 `v*` 标签推送与 GitHub Release 发布：两者都会以标签名作为镜像 tag 直接构建并晋升 release。标签只能由人推送；是否按 §1.3 启用 SemVer 标签**待维护者裁定**，未裁定前不要假定存在自动打标签。
+- **标签由谁打**：仓库当前没有任何 git 版本标签，日常路径的镜像 tag 由 `release.yml` 按 SHA 生成。`release.yml` 同时监听 `v*` 标签推送与 GitHub Release 发布：两者都会以标签名作为镜像 tag 直接构建并晋升 release。在 GitHub 上基于新 tag 创建 Release 会同时触发这两条运行，而工作流未设 `concurrency`，两条运行会各自提交 GitOps（竞态风险）——只推标签或只建 Release，择一触发。标签只能由人推送；是否按 §1.3 启用 SemVer 标签**待维护者裁定**，未裁定前不要假定存在自动打标签。
 - **与 CI 的先后**：PR 通过 CI → 合并 `main` → 手动触发 dev 晋升 → dev 冒烟通过 → 手动触发 release 晋升 → release 冒烟通过。走 `v*` 标签触发的路径跳过了「先 dev 后 release」，使用前须自行确认该提交已在 dev 验证。
-- **发版完成认定**（沿用 runbook）：dev 晋升以共享 k3s 冒烟门禁通过为准（`SHARED_K3S_SMOKE_ENABLED=true` 时）；release 晋升以 `promote-existing-image.yml` 的 release 冒烟通过为准。Web/API 冒烟只证明运行时健康，完整 HR 业务闭环以 `hr-scenario-evidence.yml` 的证据为准。
+- **发版完成认定**（沿用 runbook）：dev 晋升以共享 k3s 冒烟门禁通过为准；release 晋升以 `promote-existing-image.yml` 的 release 冒烟通过为准。两者的冒烟作业都只在 `SHARED_K3S_SMOKE_ENABLED=true` 时运行，未开启时冒烟被跳过、不构成完成认定。Web/API 冒烟只证明运行时健康，完整 HR 业务闭环以 `hr-scenario-evidence.yml` 的证据为准。
 - 本机试打不等于发版；不发版就不打版本标签；移动已推送标签须显式授权。
 
 ### 2.4 本仓与固定段的对应关系

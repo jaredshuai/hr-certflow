@@ -1,4 +1,4 @@
-<!-- lazypack:start block=agent-roles src=DECISIONS.md@0.7.0 gen=cee4751c0d95793d input=44cfdcd6b3e3f368 fp=3ced9068da811018 -->
+<!-- lazypack:start block=agent-roles src=DECISIONS.md@0.7.0 gen=cee4751c0d95793d input=138ed50eca62cedc fp=3ced9068da811018 -->
 # 角色与 Skill 映射表 (docs/agents/roles.md)
 
 > 派生自 lazypack-discipline 固定层 DECISIONS.md@0.7.0（依据 lazypack-setup 内置快照编译，来源内容标识: 6f537b1ef390cbbfa9cea245fc615cb5f727fe2b；离线事实源查阅 lazypack-setup/references/DECISIONS.md）§3。
@@ -52,7 +52,7 @@
 3. **父子票结构**：父规格收尾增加子票结果、跨模块验收与遗留事项汇总。子票关闭不自动关停父票，亦不自动重开旧票。
 <!-- lazypack:end block=agent-roles -->
 
-## 4. 项目层附注（非受管区）
+## 项目层附注（非受管区）
 
 - **本仓的提交流程**：功能分支 + PR + GitHub Actions CI（`.github/workflows/ci.yml`），由维护者合并；`main` 未设分支保护，合并前在 PR 检查页确认 CI 全绿。工单位置与操作见 `docs/agents/issue-tracker.md`。
 - **门禁接线状态**：`.githooks/pre-commit` 已随仓库交付，是否生效取决于每个 clone 的本地配置 `git config core.hooksPath .githooks`（该配置不提交）。槽位、耗时与未接入项见 `CODING_STANDARDS.md` §4。
@@ -60,3 +60,4 @@
 - **变更记录工具**：块内提到的 `scripts/changelog.mjs` 与 `CHANGELOG.md` 在本仓尚未播种；播种前不手写变更记录（见 `RELEASE.md` §2.4）。
 - **访谈材料留存（§3）**：留存策略尚未经维护者裁定（pending：未配置、零写入），故本文件暂不渲染 §3，编号自 §2 直接跳到 §4；裁定后重跑 `/lazypack-setup` 补入。
 - **多 AI 讨论章程**：改固定层条文须走 §9，执行规程见 [section9-discussion-protocol.md](section9-discussion-protocol.md)；条文以 `lazypack-discipline` 仓库 `docs/DECISIONS.md` 为准。
+- **章程文件在本仓的适用边界**：`section9-discussion-protocol.md` 是 lazypack-setup 模板的原样副本；其中「直接推送 `main`」与「主持人清理遗留文件」两类步骤在本仓不适用——提交一律走功能分支 + PR 由维护者合并，工作区文件只列清单交维护者确认，不直接删除。

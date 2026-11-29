@@ -1,4 +1,4 @@
-<!-- lazypack:start block=artifacts-register src=DECISIONS.md@0.7.0 gen=cee4751c0d95793d input=80a947ace2b4e4dc fp=01fe66049cb00239 -->
+<!-- lazypack:start block=artifacts-register src=DECISIONS.md@0.7.0 gen=cee4751c0d95793d input=1ea90f242a52bf60 fp=01fe66049cb00239 -->
 # 产物登记册 (ARTIFACTS)
 
 > 派生自 lazypack-discipline 固定层 DECISIONS.md@0.7.0（依据 lazypack-setup 内置快照编译，来源内容标识: 6f537b1ef390cbbfa9cea245fc615cb5f727fe2b；离线事实源查阅 lazypack-setup/references/DECISIONS.md）§4。

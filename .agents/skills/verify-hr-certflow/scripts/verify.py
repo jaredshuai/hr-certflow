@@ -2,10 +2,13 @@
 """verify-hr-certflow helper: doctor | drive. Synthetic data only; never touches real services.
 
   uv run --project backend --extra dev python .agents/skills/verify-hr-certflow/scripts/verify.py doctor
-  uv run --project backend --extra dev python .agents/skills/verify-hr-certflow/scripts/verify.py drive \
+  uv run --project backend --extra dev python .agents/skills/verify-hr-certflow/scripts/verify.py drive \\
       [--base-url http://127.0.0.1:PORT] FEATURE...
 
-Evidence is written to .tmp/verify/<run-id>/ (gitignored) and survives cleanup. Exit 0 = all checks passed.
+  uv run --project backend --extra dev python .agents/skills/verify-hr-certflow/scripts/verify.py env
+
+Evidence is written to .tmp/verify/<run-id>/ (gitignored) and survives cleanup. Exit 0 = all checks passed,
+1 = a check failed, 2 = usage error. Socket mode only accepts loopback base URLs.
 """
 
 from __future__ import annotations
@@ -18,8 +21,10 @@ import os
 import subprocess
 import sys
 import uuid
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
+from urllib.parse import urlsplit
 
 GIT_ROOT = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True, check=True)
 ROOT = Path(GIT_ROOT.stdout.strip())
@@ -40,9 +45,9 @@ SAFE_ENV = {
 }
 # Names only: every other outbound setting is forced empty (each is a Settings field in app/core/config.py).
 EMPTY_KEYS = (
-    "S3_ENDPOINT_URL S3_BUCKET S3_ACCESS_KEY_ID S3_SECRET_ACCESS_KEY DIFY_BASE_URL DIFY_API_KEY "
-    "WECOM_WEBHOOK_URL FEISHU_WEBHOOK_URL DINGTALK_WEBHOOK_URL NOTIFICATION_HR_RECIPIENTS "
-    "SMTP_HOST SMTP_USERNAME SMTP_PASSWORD MAIL_FROM"
+    "S3_ENDPOINT_URL S3_BUCKET S3_ACCESS_KEY_ID S3_SECRET_ACCESS_KEY DIFY_BASE_URL DIFY_API_KEY DIFY_WORKFLOW_ID "
+    "CELERY_BROKER_URL CELERY_RESULT_BACKEND WECOM_WEBHOOK_URL FEISHU_WEBHOOK_URL DINGTALK_WEBHOOK_URL "
+    "NOTIFICATION_HR_RECIPIENTS SMTP_HOST SMTP_USERNAME SMTP_PASSWORD MAIL_FROM"
 )
 SAFE_ENV.update(dict.fromkeys(EMPTY_KEYS.split(), ""))
 
@@ -52,6 +57,64 @@ def apply_safe_env() -> list[str]:
     os.environ.update(SAFE_ENV)
     os.environ.pop("CI", None)  # CI=true turns the helm-render pytest skips into failures on machines without helm
     return overridden
+
+
+def loopback_base_url(value: str) -> str:
+    """Socket mode may only talk to an instance on this machine; anything else could be a promoted environment."""
+    parts = urlsplit(value)
+    if parts.scheme != "http" or parts.hostname not in ("127.0.0.1", "localhost", "::1") or parts.path not in ("", "/"):
+        raise argparse.ArgumentTypeError(f"must be an http loopback URL such as http://127.0.0.1:18463, got {value!r}")
+    return value.rstrip("/")
+
+
+@contextmanager
+def app_client(base_url: str | None):
+    """Yields (client, transport). In-process the app's lifespan runs and in-app exceptions are raised to us."""
+    if base_url:
+        import httpx
+
+        with httpx.Client(base_url=base_url, timeout=10, follow_redirects=False) as client:
+            yield client, f"http {base_url}"
+        return
+    from app.main import create_app
+    from fastapi.testclient import TestClient
+
+    with TestClient(create_app(), client=("127.0.0.1", 50000)) as client:
+        yield client, "in-process ASGI, sentinel DB"
+
+
+class Recorded:
+    """Response-like record for a request that raised (in-app error in-process, transport error in socket mode)."""
+
+    def __init__(self, exc: Exception, status_code: int | None) -> None:
+        self.status_code = status_code
+        self.headers: dict = {}
+        self.content = b""
+        self.error = f"{type(exc).__name__}: {exc}"[:2000]
+
+    def json(self) -> dict:
+        return {}
+
+
+def call(client, method: str, path: str, kwargs: dict, in_process: bool):
+    """Returns the response, or a Recorded stand-in when the app or transport raised, so evidence is still written."""
+    try:
+        return getattr(client, method.lower())(path, **kwargs)
+    except Exception as exc:
+        # in-process: the app raised, i.e. its 500; socket mode: the instance was unreachable (no status)
+        return Recorded(exc, 500 if in_process else None)
+
+
+def file_part(part: tuple) -> dict:
+    return {"name": part[0], "bytes": len(part[1]), "content_type": part[2]}
+
+
+def describe(kwargs: dict) -> dict:
+    """JSON-safe view of what was sent: uploaded files are reduced to name, size and content type."""
+    return {
+        key: ({name: file_part(part) for name, part in value.items()} if key == "files" else value)
+        for key, value in kwargs.items()
+    }
 
 
 def csv_bytes(header: str, rows: list[tuple]) -> bytes:
@@ -113,7 +176,8 @@ def employee_rows(r) -> bool:
 
 
 def employee_reasons(r) -> bool:
-    return all(m in msg for m, msg in zip(EMP_REASONS, msgs(r), strict=True))
+    found = msgs(r)
+    return len(found) == len(EMP_REASONS) and all(m in msg for m, msg in zip(EMP_REASONS, found, strict=False))
 
 
 def type_rows(r) -> bool:
@@ -131,6 +195,11 @@ def csv_template(r, filename: str) -> bool:
 
 def bom_header(r, header: str) -> bool:
     return r.content.startswith(b"\xef\xbb\xbf" + header.encode())
+
+
+def sentinel_refused(r) -> bool:
+    # In-process the root cause is visible and must be a refused connection; socket mode only sees the 500.
+    return ok(r, 500) and (getattr(r, "error", None) is None or "refused" in r.error.lower())
 
 
 def step(sid: str, method: str, path: str, request: dict, checks: list) -> tuple:
@@ -154,7 +223,7 @@ FEATURES = {
             ("caller request id is reused", lambda r: r.headers.get("x-request-id") == "verify-run-synthetic"),
         ]),
         step("db-sentinel-guard", "GET", "/api/v1/employees", {}, [
-            ("500: DB-backed route stops at the sentinel (127.0.0.1:1)", lambda r: ok(r, 500)),
+            ("500: DB-backed route stops at the sentinel (127.0.0.1:1)", sentinel_refused),
         ]),
     ],
     "master-data-import-validation": [
@@ -204,28 +273,20 @@ FEATURES = {
 }
 
 
-def make_client(base_url: str | None):
-    if base_url:
-        import httpx
-
-        return httpx.Client(base_url=base_url, timeout=10, follow_redirects=False), f"http {base_url}"
-    from app.main import create_app
-    from fastapi.testclient import TestClient
-
-    # raise_server_exceptions=False: a server error becomes a recorded 500 instead of a traceback
-    return (
-        TestClient(create_app(), client=("127.0.0.1", 50000), raise_server_exceptions=False),
-        "in-process ASGI, sentinel DB",
-    )
-
-
 def doctor() -> int:
     overridden = apply_safe_env()
     from app.core.config import get_settings
 
     settings = get_settings()
     tools = {t: (Path(sys.executable).parent / t).exists() for t in ("ruff", "ty", "pytest", "uvicorn")}
-    client, _ = make_client(None)
+
+    def app_answers(path: str, check) -> bool:
+        try:
+            with app_client(None) as (client, _):
+                return bool(check(client.get(path)))
+        except Exception:  # a failing startup or route is a failed check, never a crash
+            return False
+
     checks = [
         (
             "repo-root",
@@ -247,8 +308,11 @@ def doctor() -> int:
             "evidence dir is gitignored",
             subprocess.run(["git", "check-ignore", "-q", ".tmp/verify"], cwd=ROOT).returncode == 0,
         ),
-        ("app answers GET /api/v1/health with 200", client.get("/api/v1/health").status_code == 200),
-        ("GET /api/v1/me returns the labelled dev operator", client.get("/api/v1/me").json() == ME),
+        (
+            "app starts (lifespan) and answers GET /api/v1/health with 200",
+            app_answers("/api/v1/health", lambda r: ok(r, 200)),
+        ),
+        ("GET /api/v1/me returns the labelled dev operator", app_answers("/api/v1/me", lambda r: js(r) == ME)),
     ]
     report = {
         "run_id": EVIDENCE.name,
@@ -272,35 +336,38 @@ def doctor() -> int:
 
 
 def drive(base_url: str | None, features: list[str]) -> int:
+    unknown = [f for f in features if f not in FEATURES]
+    if unknown:
+        print(f"unknown feature {', '.join(unknown)}; known: {', '.join(sorted(FEATURES))}", file=sys.stderr)
+        return 2
     apply_safe_env()
-    client, transport = make_client(base_url)
+    in_process = base_url is None
     EVIDENCE.mkdir(parents=True, exist_ok=True)
-    failed, lines = False, [f"# verify-hr-certflow drive {EVIDENCE.name}", f"transport: {transport}", ""]
-    for fid in features:
-        if fid not in FEATURES:
-            print(f"unknown feature {fid!r}; known: {', '.join(sorted(FEATURES))}", file=sys.stderr)
-            return 2
-        steps = []
-        for sid, method, path, kwargs, checks in FEATURES[fid]:
-            r = getattr(client, method.lower())(path, **kwargs)
-            results = [{"check": name, "passed": bool(pred(r))} for name, pred in checks]
-            status = "PASS" if all(c["passed"] for c in results) else "FAIL"
-            failed |= status == "FAIL"
-            steps.append(
-                {
-                    "step": sid,
-                    "method": method,
-                    "path": path,
-                    "status_code": r.status_code,
-                    "request_id": r.headers.get("x-request-id"),
-                    "body": r.content.decode("utf-8", "replace")[:2000],
-                    "checks": results,
-                    "status": status,
-                }
-            )
-            lines.append(f"- {fid}/{sid}: {status} (HTTP {r.status_code})")
-        out = {"feature": fid, "transport": transport, "steps": steps}
-        (EVIDENCE / f"{fid}.json").write_text(json.dumps(out, ensure_ascii=False, indent=2), encoding="utf-8")
+    failed, lines = False, []
+    with app_client(base_url) as (client, transport):
+        lines = [f"# verify-hr-certflow drive {EVIDENCE.name}", f"transport: {transport}", ""]
+        for fid in features:
+            steps = []
+            for sid, method, path, kwargs, checks in FEATURES[fid]:
+                r = call(client, method, path, kwargs, in_process)
+                results = [{"check": name, "passed": bool(pred(r))} for name, pred in checks]
+                status = "PASS" if all(c["passed"] for c in results) else "FAIL"
+                failed |= status == "FAIL"
+                steps.append(
+                    {
+                        "step": sid,
+                        "request": {"method": method, "path": path, "kwargs": describe(kwargs)},
+                        "status_code": r.status_code,
+                        "request_id": r.headers.get("x-request-id"),
+                        "error": getattr(r, "error", None),
+                        "body": r.content.decode("utf-8", "replace")[:2000],
+                        "checks": results,
+                        "status": status,
+                    }
+                )
+                lines.append(f"- {fid}/{sid}: {status} (HTTP {r.status_code})")
+            out = {"feature": fid, "transport": transport, "steps": steps}
+            (EVIDENCE / f"{fid}.json").write_text(json.dumps(out, ensure_ascii=False, indent=2), encoding="utf-8")
     (EVIDENCE / "summary.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
     print("\n".join(lines[2:]))
     print(f"drive {'PASS' if not failed else 'FAIL'} | evidence: {EVIDENCE.relative_to(ROOT)}")
@@ -311,10 +378,14 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("doctor")
+    sub.add_parser("env", help="print the sentinel assignments for socket mode (Launch recipe)")
     p = sub.add_parser("drive")
-    p.add_argument("--base-url", help="drive an instance started with the Launch recipe instead of in-process")
+    p.add_argument("--base-url", type=loopback_base_url, help="drive an instance started with the Launch recipe")
     p.add_argument("features", nargs="+")
     args = parser.parse_args()
+    if args.command == "env":
+        print(" ".join(f"{k}={v}" for k, v in SAFE_ENV.items()))
+        return 0
     return doctor() if args.command == "doctor" else drive(args.base_url, args.features)
 
 

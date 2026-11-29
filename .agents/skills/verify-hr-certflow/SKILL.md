@@ -16,13 +16,12 @@ Interview basis (2026-11-29): `backend/app/api/routes/`, the repo's harness `fas
 
 ## Launch
 
-Default is in-process: `drive` imports `create_app()` and calls it through `TestClient` under the sentinel environment — no socket, server or Docker. Ready = `doctor` passes. Socket mode drives the same features over HTTP; start it from a shell without exported service credentials:
+Default is in-process: `drive` imports `create_app()` and calls it through `TestClient` under the sentinel environment — no socket, server or Docker. Ready = `doctor` passes. Socket mode drives the same features over HTTP with the same sentinel environment (`$S env` prints it):
 
 ```sh
+S="uv run --project backend --extra dev python .agents/skills/verify-hr-certflow/scripts/verify.py"
 RUN=.tmp/verify/manual-$(date +%Y%m%d%H%M%S); mkdir -p "$RUN"
-env -u CI APP_ENV=local AUTH_REQUIRED=false APP_ID= AUTO_CREATE_TABLES=false TRUSTED_PROXY_CIDRS= \
-  DATABASE_URL='postgresql+psycopg://verify:verify@127.0.0.1:1/verify_sentinel' REDIS_URL='redis://127.0.0.1:1/0' \
-  uv run --project backend --extra dev uvicorn app.main:app --host 127.0.0.1 --port 18463 >"$RUN/uvicorn.log" 2>&1 &
+env -u CI $($S env) uv run --project backend --extra dev uvicorn app.main:app --host 127.0.0.1 --port 18463 >"$RUN/uvicorn.log" 2>&1 &
 echo $! >"$RUN/instance.pid"   # ready once GET http://127.0.0.1:18463/_internal/healthz returns 204
 ```
 
@@ -30,14 +29,13 @@ Full HR flows (upload → extraction → review → ledger → reminders → das
 
 ## Doctor
 
-`uv run --project backend --extra dev python .agents/skills/verify-hr-certflow/scripts/verify.py doctor` — read-only: repo root, venv Python ≥3.12, gate tools on PATH, sentinel settings, evidence dir gitignored, `/api/v1/health`, `/api/v1/me`. Run first whenever anything looks off. Exit 0 = pass.
+`$S doctor` — read-only: repo root, venv Python ≥3.12, gate tools on PATH, sentinel settings, evidence dir gitignored, app lifespan plus `/api/v1/health` and `/api/v1/me`. Run first whenever anything looks off. Exit 0 = pass.
 
 ## Drive
 
 ```sh
-V="uv run --project backend --extra dev python .agents/skills/verify-hr-certflow/scripts/verify.py drive"
-$V service-health-and-identity master-data-import-validation     # in-process
-$V --base-url http://127.0.0.1:18463 service-health-and-identity  # socket mode
+$S drive service-health-and-identity master-data-import-validation     # in-process
+$S drive --base-url http://127.0.0.1:18463 service-health-and-identity  # socket mode (loopback only)
 (cd frontend && npm test)                                        # frontend unit suite
 env -u CI -u DATABASE_URL uv run --project backend --extra dev pytest backend/tests -q -p no:cacheprovider  # backend suite
 ```

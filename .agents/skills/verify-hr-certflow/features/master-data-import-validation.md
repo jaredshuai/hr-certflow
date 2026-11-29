@@ -8,7 +8,7 @@ HR bulk-imports employees and certificate types from CSV. Before any row is writ
 - `empty-file-rejected` — empty upload → 400 `CSV 文件不能为空`.
 - `invalid-employee-rows` — missing name, unknown status, invalid email, missing number.
 - `invalid-certificate-type-rows` — missing code, non-integer validity months.
-- `create-employee-validation` — empty payload → 422 naming the fields.
+- `create-employee-validation` — payload `{"employee_no": ""}` → 422 naming `employee_no` and `name`.
 
 ## How to get to it (user POV)
 
