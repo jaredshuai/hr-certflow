@@ -367,15 +367,28 @@ def drive(base_url: str | None, features: list[str]) -> int:
             for fid in features:
                 steps = []
                 for sid, method, path, kwargs, checks, in_process_only in FEATURES[fid]:
-                    r = call(client, method, path, kwargs, in_process)
                     if in_process_only and not in_process:
-                        # A generic socket 500 has no visible cause; do not count it as proof of the sentinel.
-                        results = [{"check": "skipped: sentinel cause is only observable in-process", "passed": None}]
-                        status = "SKIP"
-                    else:
-                        results = [{"check": name, "passed": bool(pred(r))} for name, pred in checks]
-                        status = "PASS" if all(c["passed"] for c in results) else "FAIL"
-                        failed |= status == "FAIL"
+                        # Do not send the request at all: a local server backed by a real DB could return PII.
+                        steps.append(
+                            {
+                                "step": sid,
+                                "request": {"method": method, "path": path, "kwargs": describe(kwargs)},
+                                "status_code": None,
+                                "request_id": None,
+                                "error": None,
+                                "body": None,
+                                "checks": [
+                                    {"check": "skipped: unobservable in socket mode, request not sent", "passed": None}
+                                ],
+                                "status": "SKIP",
+                            }
+                        )
+                        lines.append(f"- {fid}/{sid}: SKIP (not sent: sentinel cause is only observable in-process)")
+                        continue
+                    r = call(client, method, path, kwargs, in_process)
+                    results = [{"check": name, "passed": bool(pred(r))} for name, pred in checks]
+                    status = "PASS" if all(c["passed"] for c in results) else "FAIL"
+                    failed |= status == "FAIL"
                     steps.append(
                         {
                             "step": sid,
