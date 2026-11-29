@@ -346,3 +346,16 @@ class name):
 
 > 四类工具各司其职、不可替代：`fast_context` 管"概念在哪"、`codegraph`
 > 管"谁调谁"、`codebase-memory` 管"静态指标 + 全景"、`rg` 兜底文本/计数/特殊符号。
+
+<!-- lazypack:start block=resident-discipline src=DECISIONS.md@0.7.0 gen=cee4751c0d95793d input=290a304bd63169bf fp=0e8a8af3a42d2b9e -->
+## 工程纪律指针 (lazypack-discipline)
+
+> 派生自 lazypack-discipline 固定层 DECISIONS.md@0.7.0（依据 lazypack-setup 内置快照编译，来源内容标识: 6f537b1ef390cbbfa9cea245fc615cb5f727fe2b；离线事实源查阅 lazypack-setup/references/DECISIONS.md）。本段为受管托管区，请勿手工破坏标记行。
+
+- **纪律唯一事实源**：固定层规则跨项目不变。如需修改固定层，须走 [多 AI 讨论章程（§9）](docs/agents/section9-discussion-protocol.md)。
+- **双角色门禁要求**：执行者和审查者都必须运行适用的质量门禁；未接线、不适用、运行失败等按事实报告，不宣称通过或已生效。
+- **角色与职责**：查阅 [docs/agents/roles.md](docs/agents/roles.md)，遵循各角色防撞车边界与项目指引。
+- **产物登记册**：查阅 [docs/ARTIFACTS.md](docs/ARTIFACTS.md)，一个东西只有一个家，未登记产物视为未决。
+- **编码标准**：查阅 [CODING_STANDARDS.md](CODING_STANDARDS.md)，执行者与审查者共同对照执行。
+- **发版纪律**：查阅 [RELEASE.md](RELEASE.md)，遵循 Conventional Commits 与 SemVer 版本映射。
+<!-- lazypack:end block=resident-discipline -->
