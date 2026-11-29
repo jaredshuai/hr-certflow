@@ -38,6 +38,7 @@ SAFE_ENV = {
     "APP_ENV": "local",
     "AUTH_REQUIRED": "false",
     "APP_ID": "",
+    "DEV_OPERATOR_NAME": "dev-unauthenticated",
     "AUTO_CREATE_TABLES": "false",
     "TRUSTED_PROXY_CIDRS": "",
     "DATABASE_URL": SENTINEL_DB,
@@ -60,10 +61,21 @@ def apply_safe_env() -> list[str]:
 
 
 def loopback_base_url(value: str) -> str:
-    """Socket mode may only talk to an instance on this machine; anything else could be a promoted environment."""
+    """Socket mode may only talk to a local instance, and the URL is copied into evidence: no userinfo/query/fragment."""
     parts = urlsplit(value)
-    if parts.scheme != "http" or parts.hostname not in ("127.0.0.1", "localhost", "::1") or parts.path not in ("", "/"):
-        raise argparse.ArgumentTypeError(f"must be an http loopback URL such as http://127.0.0.1:18463, got {value!r}")
+    if (
+        parts.scheme != "http"
+        or parts.hostname not in ("127.0.0.1", "localhost", "::1")
+        or parts.path not in ("", "/")
+        or parts.username is not None
+        or parts.password is not None
+        or parts.query
+        or parts.fragment
+    ):
+        raise argparse.ArgumentTypeError(
+            "must be a bare http loopback URL without credentials, query or fragment, "
+            f"such as http://127.0.0.1:18463, got {value!r}"
+        )
     return value.rstrip("/")
 
 
@@ -198,8 +210,10 @@ def bom_header(r, header: str) -> bool:
 
 
 def sentinel_refused(r) -> bool:
-    # In-process the root cause is visible and must be a refused connection; socket mode only sees the 500.
-    return ok(r, 500) and (getattr(r, "error", None) is None or "refused" in r.error.lower())
+    # In-process the root cause is visible and must be a connection failure to the closed sentinel; socket mode only
+    # sees the 500. Linux says "refused"; Windows may report "connection timeout" for the same closed port.
+    error = (getattr(r, "error", None) or "").lower()
+    return ok(r, 500) and (not error or any(k in error for k in ("refused", "connection timeout", "could not connect")))
 
 
 def step(sid: str, method: str, path: str, request: dict, checks: list) -> tuple:
@@ -278,7 +292,8 @@ def doctor() -> int:
     from app.core.config import get_settings
 
     settings = get_settings()
-    tools = {t: (Path(sys.executable).parent / t).exists() for t in ("ruff", "ty", "pytest", "uvicorn")}
+    bindir = Path(sys.executable).parent
+    tools = {t: any((bindir / name).exists() for name in (t, f"{t}.exe")) for t in ("ruff", "ty", "pytest", "uvicorn")}
 
     def app_answers(path: str, check) -> bool:
         try:
@@ -343,31 +358,40 @@ def drive(base_url: str | None, features: list[str]) -> int:
     apply_safe_env()
     in_process = base_url is None
     EVIDENCE.mkdir(parents=True, exist_ok=True)
-    failed, lines = False, []
-    with app_client(base_url) as (client, transport):
-        lines = [f"# verify-hr-certflow drive {EVIDENCE.name}", f"transport: {transport}", ""]
-        for fid in features:
-            steps = []
-            for sid, method, path, kwargs, checks in FEATURES[fid]:
-                r = call(client, method, path, kwargs, in_process)
-                results = [{"check": name, "passed": bool(pred(r))} for name, pred in checks]
-                status = "PASS" if all(c["passed"] for c in results) else "FAIL"
-                failed |= status == "FAIL"
-                steps.append(
-                    {
-                        "step": sid,
-                        "request": {"method": method, "path": path, "kwargs": describe(kwargs)},
-                        "status_code": r.status_code,
-                        "request_id": r.headers.get("x-request-id"),
-                        "error": getattr(r, "error", None),
-                        "body": r.content.decode("utf-8", "replace")[:2000],
-                        "checks": results,
-                        "status": status,
-                    }
-                )
-                lines.append(f"- {fid}/{sid}: {status} (HTTP {r.status_code})")
-            out = {"feature": fid, "transport": transport, "steps": steps}
-            (EVIDENCE / f"{fid}.json").write_text(json.dumps(out, ensure_ascii=False, indent=2), encoding="utf-8")
+    transport = f"http {base_url}" if base_url else "in-process ASGI, sentinel DB"
+    failed, lines = False, [f"# verify-hr-certflow drive {EVIDENCE.name}", f"transport: {transport}", ""]
+    try:
+        with app_client(base_url) as (client, transport):
+            for fid in features:
+                steps = []
+                for sid, method, path, kwargs, checks in FEATURES[fid]:
+                    r = call(client, method, path, kwargs, in_process)
+                    results = [{"check": name, "passed": bool(pred(r))} for name, pred in checks]
+                    status = "PASS" if all(c["passed"] for c in results) else "FAIL"
+                    failed |= status == "FAIL"
+                    steps.append(
+                        {
+                            "step": sid,
+                            "request": {"method": method, "path": path, "kwargs": describe(kwargs)},
+                            "status_code": r.status_code,
+                            "request_id": r.headers.get("x-request-id"),
+                            "error": getattr(r, "error", None),
+                            "body": r.content.decode("utf-8", "replace")[:2000],
+                            "checks": results,
+                            "status": status,
+                        }
+                    )
+                    lines.append(f"- {fid}/{sid}: {status} (HTTP {r.status_code})")
+                out = {"feature": fid, "transport": transport, "steps": steps}
+                (EVIDENCE / f"{fid}.json").write_text(json.dumps(out, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception as exc:  # startup failure: a failed run with evidence, never a bare traceback
+        failed = True
+        detail = f"{type(exc).__name__}: {exc}"[:2000]
+        lines.append(f"- startup: FAIL ({detail})")
+        (EVIDENCE / "startup.json").write_text(
+            json.dumps({"transport": transport, "features": features, "error": detail}, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
     (EVIDENCE / "summary.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
     print("\n".join(lines[2:]))
     print(f"drive {'PASS' if not failed else 'FAIL'} | evidence: {EVIDENCE.relative_to(ROOT)}")

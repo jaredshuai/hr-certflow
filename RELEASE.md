@@ -48,8 +48,8 @@
 
 ### 2.3 版本标签与发版完成认定
 
-- **标签由谁打**：仓库当前没有任何 git 版本标签，日常路径的镜像 tag 由 `release.yml` 按 SHA 生成。`release.yml` 同时监听 `v*` 标签推送与 GitHub Release 发布：两者都会以标签名作为镜像 tag 直接构建并晋升 release。在 GitHub 上基于新 tag 创建 Release 会同时触发这两条运行，而工作流未设 `concurrency`，两条运行会各自提交 GitOps（竞态风险）——只推标签或只建 Release，择一触发。标签只能由人推送；是否按 §1.3 启用 SemVer 标签**待维护者裁定**，未裁定前不要假定存在自动打标签。
-- **与 CI 的先后**：PR 通过 CI → 合并 `main` → 手动触发 dev 晋升 → dev 冒烟通过 → 手动触发 release 晋升 → release 冒烟通过。走 `v*` 标签触发的路径跳过了「先 dev 后 release」，使用前须自行确认该提交已在 dev 验证。
+- **标签由谁打**：仓库当前没有任何 git 版本标签，日常路径的镜像 tag 由 `release.yml` 按 SHA 生成。`release.yml` 同时监听 `v*` 标签推送与 GitHub Release 发布，但这两条触发目前都**无法完成 GitOps 晋升**：`actions/checkout` 在标签/Release 事件下检出的是 detached tag，而 `release.yml` 的「Commit promotion」步骤使用不带参数的 `git push`；detached HEAD 没有可推送的分支，该步骤会失败，`deploy/gitops/release/values.yaml` 不会更新（镜像仍会构建并推送）。所以这两条路径只能用于试构建，不是可用的发版路径；可用路径是 §2.2 的手动 `workflow_dispatch --ref main`。另外，基于新 tag 创建 Release 会同时触发 `push: tags` 与 `release: published` 两次运行，造成重复构建；这里不存在「两次 GitOps 提交竞态」——两次都会在 `git push` 处失败。标签只能由人推送；是否按 §1.3 启用 SemVer 标签**待维护者裁定**，未裁定前不要假定存在自动打标签。
+- **与 CI 的先后**：PR 通过 CI → 合并 `main` → 手动触发 dev 晋升 → dev 冒烟通过 → 手动触发 release 晋升 → release 冒烟通过。标签/Release 触发路径（当前不可用，见上）即使修复也会跳过「先 dev 后 release」，使用前须自行确认该提交已在 dev 验证。
 - **发版完成认定**（沿用 runbook）：dev 晋升以共享 k3s 冒烟门禁通过为准；release 晋升以 `promote-existing-image.yml` 的 release 冒烟通过为准。两者的冒烟作业都只在 `SHARED_K3S_SMOKE_ENABLED=true` 时运行，未开启时冒烟被跳过、不构成完成认定。Web/API 冒烟只证明运行时健康，完整 HR 业务闭环以 `hr-scenario-evidence.yml` 的证据为准。
 - 本机试打不等于发版；不发版就不打版本标签；移动已推送标签须显式授权。
 

@@ -29,11 +29,17 @@ Full HR flows (upload → extraction → review → ledger → reminders → das
 
 ## Doctor
 
-`$S doctor` — read-only: repo root, venv Python ≥3.12, gate tools on PATH, sentinel settings, evidence dir gitignored, app lifespan plus `/api/v1/health` and `/api/v1/me`. Run first whenever anything looks off. Exit 0 = pass.
+```sh
+S="uv run --project backend --extra dev python .agents/skills/verify-hr-certflow/scripts/verify.py"
+$S doctor
+```
+
+Read-only: repo root, venv Python ≥3.12, gate tools on PATH, sentinel settings, evidence dir gitignored, app lifespan plus `/api/v1/health` and `/api/v1/me`. Run first whenever anything looks off. Exit 0 = pass.
 
 ## Drive
 
 ```sh
+S="uv run --project backend --extra dev python .agents/skills/verify-hr-certflow/scripts/verify.py"
 $S drive service-health-and-identity master-data-import-validation     # in-process
 $S drive --base-url http://127.0.0.1:18463 service-health-and-identity  # socket mode (loopback only)
 (cd frontend && npm test)                                        # frontend unit suite
