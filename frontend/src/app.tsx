@@ -4,13 +4,14 @@ import { App as AntdApp, ConfigProvider } from 'antd';
 import zhCN from 'antd/locale/zh_CN';
 import type { ThemeConfig } from 'antd';
 import 'dayjs/locale/zh-cn';
-import type { ReactNode } from 'react';
+import { useEffect, type ReactNode } from 'react';
 
 import { AuthGate } from '@/components/AuthGate';
 import { CurrentOperator } from '@/components/CurrentOperator';
 import { ErrorBoundary } from '@/components/ErrorBoundary';
 import { actorProvider } from '@/utils/actorProvider';
 import { isAuthError } from '@/utils/apiErrors';
+import { installAutofillGuard } from '@/utils/autofillGuard';
 import { initGlitchtip } from '@/utils/glitchtip';
 import { resolveAppBase } from '@/utils/loginRedirect';
 import { setMessageInstance } from '@/utils/messageApi';
@@ -146,11 +147,20 @@ function MessageInstaller() {
   return null;
 }
 
+// 全局防密码管理器误触守卫（Item #130）：AntD <Select showSearch> 等组件内部
+// 渲染的搜索框容易被 Bitwarden / 1Password / LastPass 误判为账号框，弹出自动
+// 填充浮层遮挡下拉选项。守卫在根组件挂载、卸载时断开监听。
+function AutofillGuardInstaller() {
+  useEffect(() => installAutofillGuard(document), []);
+  return null;
+}
+
 export function rootContainer(container: ReactNode) {
   return (
     <ErrorBoundary>
       <ConfigProvider locale={zhCN} theme={appTheme}>
         <AntdApp>
+          <AutofillGuardInstaller />
           <MessageInstaller />
           <ProConfigProvider intl={zhCNIntl}>{container}</ProConfigProvider>
         </AntdApp>
