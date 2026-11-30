@@ -20,6 +20,11 @@ spec:
     metadata:
       annotations:
         checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        {{- if .Values.metrics.enabled }}
+        prometheus.io/scrape: "true"
+        prometheus.io/path: /_internal/metrics
+        prometheus.io/port: {{ .Values.api.port | quote }}
+        {{- end }}
       labels:
         {{- include "hr-certflow.selectorLabels" . | nindent 8 }}
         app.kubernetes.io/component: api
@@ -40,6 +45,10 @@ spec:
                 name: {{ include "hr-certflow.fullname" . }}-config
             - secretRef:
                 name: {{ .Values.runtimeSecretName }}
+          {{- if .Values.metrics.enabled }}
+          env:
+            {{- include "hr-certflow.metrics.env" . | nindent 12 }}
+          {{- end }}
           readinessProbe:
             httpGet:
               path: {{ .Values.api.probes.path | default "/_internal/healthz" }}

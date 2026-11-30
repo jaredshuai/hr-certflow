@@ -1,0 +1,47 @@
+{{- include "hr-certflow.metrics.validate" . }}
+{{- if and .Values.metrics.enabled .Values.metrics.service.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "hr-certflow.metrics.serviceName" . }}
+  labels:
+    {{- include "hr-certflow.labels" . | nindent 4 }}
+    app.kubernetes.io/component: api-metrics
+  annotations:
+    prometheus.io/scrape: "true"
+    prometheus.io/path: /_internal/metrics
+    prometheus.io/port: {{ .Values.api.port | quote }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "hr-certflow.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: api
+  ports:
+    - name: metrics
+      port: {{ .Values.api.port }}
+      targetPort: http
+      protocol: TCP
+{{- if .Values.metrics.ingress.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ include "hr-certflow.metrics.serviceName" . }}
+  labels:
+    {{- include "hr-certflow.labels" . | nindent 4 }}
+    app.kubernetes.io/component: api-metrics
+spec:
+  ingressClassName: {{ .Values.metrics.ingress.className | quote }}
+  rules:
+    - host: {{ .Values.metrics.ingress.host | quote }}
+      http:
+        paths:
+          - path: /_internal/metrics
+            pathType: Exact
+            backend:
+              service:
+                name: {{ include "hr-certflow.metrics.serviceName" . }}
+                port:
+                  name: metrics
+{{- end }}
+{{- end }}

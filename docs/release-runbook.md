@@ -388,6 +388,15 @@ AUTH_REQUIRED: "false"   # 不设 APP_ID：不发 /auth/*，所有请求记在�
   对端可信时审计 IP 取 `X-Forwarded-For` 第一跳，否则只记录对端地址。
 - `AUTH_REQUIRED=false` 且未接 SDK 时，所有请求都记在固定开发操作人名下
   （审计 `actor_source=dev-unauthenticated`），请求里的身份头不会被采信。
+- 应用指标默认关闭。只有同时设置 `METRICS_ENABLED=true` 和
+  `METRICS_ALLOWED_CIDRS`（逗号分隔的抓取来源 CIDR，空列表拒绝全部来源）后，
+  API 才对 `GET`/`HEAD /_internal/metrics` 返回 Prometheus 文本。
+  `METRICS_TRUSTED_PROXY_CIDRS` 默认空：不采信 `X-Forwarded-For`，只有直连对端
+  落在该列表里时才取最右侧不受信任的一跳。这三项与 `TRUSTED_PROXY_CIDRS` 无关，
+  由集群侧注入，公开 chart 默认不写具体网段。公开业务 Ingress 不转发该路径；
+  需要单独的 metrics Ingress 时必须同时打开 `metrics.enabled`、
+  `metrics.service.enabled`、`metrics.ingress.enabled`，并提供独立的 class 与 host，
+  路径类型为 Exact。
 
 API 启动时校验，配置不安全时拒绝启动：
 

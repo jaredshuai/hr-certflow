@@ -58,6 +58,13 @@ class Settings(BaseSettings):
     upload_prefix: str = Field(default="hr-certflow/local/certificates", min_length=1)
 
     trusted_proxy_cidrs: str = ""
+    # Read-only Prometheus endpoint. Off by default. CIDR lists stay empty here;
+    # cluster config injects the scrape sources. An empty allowlist denies every
+    # caller even when the switch is on. These lists are independent of
+    # TRUSTED_PROXY_CIDRS, which only authenticates the business actor header.
+    metrics_enabled: bool = False
+    metrics_allowed_cidrs: str = ""
+    metrics_trusted_proxy_cidrs: str = ""
     auth_required: bool = False
     # AUTH_REQUIRED=false 时（仅 local/dev）所有请求都记在这个固定操作人名下，请求无法覆盖。
     dev_operator_name: str = Field(default="dev-unauthenticated", min_length=1, max_length=128)
@@ -67,6 +74,21 @@ class Settings(BaseSettings):
     def _dev_operator_name_not_blank(cls, value: str) -> str:
         if not value.strip():
             raise ValueError("DEV_OPERATOR_NAME must not be blank")
+        return value
+
+    @field_validator("metrics_allowed_cidrs", "metrics_trusted_proxy_cidrs")
+    @classmethod
+    def _metrics_cidrs_are_valid(cls, value: str) -> str:
+        for part in value.split(","):
+            item = part.strip()
+            if not item:
+                continue
+            try:
+                ipaddress.ip_network(item, strict=False)
+            except ValueError as exc:
+                raise ValueError(
+                    "METRICS_ALLOWED_CIDRS and METRICS_TRUSTED_PROXY_CIDRS must be comma-separated CIDRs"
+                ) from exc
         return value
 
     # #33 第 3 步：设置 APP_ID 即启用 jxccs-access（BFF 登录 + 业务会话 + 授权中心）。

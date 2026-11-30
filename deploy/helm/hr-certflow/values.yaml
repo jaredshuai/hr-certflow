@@ -125,6 +125,20 @@ glitchtip:
   environment: ""
   release: ""
 
+# 可选只读 Prometheus 端点。默认全关，普通 helm template 不增加 Service、注解或环境变量。
+# 抓取网段由集群侧注入，这里保持为空。公开 Ingress 不转发 /_internal/metrics。
+# metrics.ingress 是独立的 Exact 路径 Ingress，只有同时提供 className 与 host 才允许打开。
+metrics:
+  enabled: false
+  allowedCidrs: []
+  trustedProxyCidrs: []
+  service:
+    enabled: false
+  ingress:
+    enabled: false
+    className: ""
+    host: ""
+
 ingress:
   enabled: true
   className: traefik

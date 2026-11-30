@@ -19,6 +19,7 @@ from app.api.deps import REQUEST_CONTEXT_STATE_KEY, REQUEST_ID_HEADER, build_req
 from app.api.router import api_router
 from app.api.routes import internal
 from app.core.config import get_settings, validate_auth_settings
+from app.core.metrics import install_metrics
 from app.db.base import Base
 from app.db.session import get_engine
 
@@ -182,6 +183,9 @@ def create_app() -> FastAPI:
     def root() -> dict[str, str]:
         return {"service": settings.app_name, "status": "ok"}
 
+    # Added last so the scrape gate is the outermost middleware, ahead of CORS
+    # and the auth PEP. Business routes still pass through both unchanged.
+    install_metrics(app, settings)
     return app
 
 

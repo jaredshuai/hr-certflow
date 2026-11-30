@@ -90,6 +90,10 @@ Smoke targets:
   API proxy and falls back to Deployment readiness when proxy access is absent
 - `/api/v1/health` remains session-protected in dev and is not an unauthenticated
   smoke endpoint.
+- `GET /_internal/metrics` is an optional Prometheus text endpoint. It stays
+  unregistered to callers unless `METRICS_ENABLED=true`, and an empty
+  `METRICS_ALLOWED_CIDRS` denies every source. The public Ingress does not
+  route this path. The release runbook lists the cluster-side switches.
 
 The chart assumes infra has already provisioned:
 

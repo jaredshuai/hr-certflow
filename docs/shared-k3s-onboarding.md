@@ -57,7 +57,9 @@ adapter chain must not be reintroduced (stripping client-supplied
 
 `/api/v1/health` remains an application endpoint, but dev requests require a
 valid `jxccs-access` business session. It must not be used as the unauthenticated
-smoke path. The deployed API smoke therefore runs
+smoke path. `GET /_internal/metrics` is not a probe. It stays closed unless the
+cluster injects `METRICS_ENABLED` and a scrape-source allowlist, and the public
+Ingress does not route it. The deployed API smoke therefore runs
 `scripts/smoke_api_probe.py` through the Kubernetes API proxy and falls back to
 Deployment readiness when `services/proxy` is unavailable.
 
