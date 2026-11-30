@@ -96,6 +96,7 @@ Cookbook Essentials` 段。
   solves the problem cleanly.
 - Keep custom code focused on business mapping, validation, API integration, and
   audit/trace behavior.
+- 修改或新建前端页面、表单、鉴权初始化、监控配置或前端单测前，若已加载 `frontend-platform-pitfalls` 技能，按需查阅其避坑基线。
 
 ## Release And Verification
 
