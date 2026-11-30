@@ -259,11 +259,13 @@ test('只监听 childList/subtree，绝不监听 attributes（防自触发死循
   }
 });
 
-test('业务视图挂载 <Select showSearch> 后，底层 input 具备四个忽略属性', () => {
+test('按 AntD <Select showSearch> 内部结构构造的 DOM 节点被补上四个忽略属性', () => {
   const root = documentWith();
   const guard = installGuarded(root);
   try {
-    // 与 AntD 6 <Select showSearch> 实际渲染结构一致：外层 div 拿不到内部 input。
+    // 这里刻意用手工构造的合成 DOM 验证守卫本身，不渲染 React 组件：
+    // app.tsx 的挂载接线由 lint / type-check / build 覆盖。
+    // 结构与 AntD 6 <Select showSearch> 实际渲染一致：外层 div 拿不到内部 input。
     const select = element('div', { class: 'ant-select ant-select-show-search' });
     const selector = select.appendChild(element('div', { class: 'ant-select-selector' }));
     const selectionSearch = selector.appendChild(element('span', { class: 'ant-select-selection-search' }));
