@@ -1,10 +1,10 @@
 {
   "version": "1.0",
-  "updated": "2026-11-28T00:20:21Z",
+  "updated": "2026-12-01T03:04:11Z",
   "baseline": {
-    "score": 71.49,
-    "killed": 178,
-    "survived": 71,
+    "score": 95.58,
+    "killed": 238,
+    "survived": 11,
     "total": 249
   }
 }

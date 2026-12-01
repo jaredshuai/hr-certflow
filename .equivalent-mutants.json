@@ -1,0 +1,25 @@
+{
+  "version": "1.0",
+  "exemptions": [
+    {
+      "id": "equiv-001",
+      "file": "backend/app/services/audit.py",
+      "line": 131,
+      "mutationType": "Unknown",
+      "reason": "_sanitize_audit_mapping 的入参类型是 dict | None：None 在上一行提前返回，dict 进入 sanitize_audit_payload 后必走 isinstance(value, dict) 分支并返回 dict，所以 else {\"value\": sanitized} 分支对任何合法入参都不可执行，键名被改坏不影响结果。若 _sanitize_audit_mapping 放宽入参类型（允许非 dict），本条目须重审。",
+      "exemptedBy": "jaredshuai",
+      "exemptedAt": "2026-12-01T03:10:00Z",
+      "reviewRequired": false
+    },
+    {
+      "id": "equiv-002",
+      "file": "backend/app/services/notifications.py",
+      "line": 131,
+      "mutationType": "KeywordArgument",
+      "reason": "_send_email 把 From 设为 mail_from or \"\"，兜底值只在 mail_from 为空时生效；唯一调用方 send_to_hr（同文件第 81 行）要求 mail_from 非空才调用 _send_email，否则记 skipped/smtp_missing_or_no_recipients，所以兜底值 \"\" 与 \"XXXX\" 对任何经 send_to_hr 的输入都不可区分。若新增绕过 send_to_hr 直接调用 _send_email 的路径，或放宽该前置条件，本条目须重审。",
+      "exemptedBy": "jaredshuai",
+      "exemptedAt": "2026-12-01T03:10:00Z",
+      "reviewRequired": true
+    }
+  ]
+}

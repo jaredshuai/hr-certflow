@@ -198,6 +198,48 @@ lazypack-discipline `9746a99`（@version 1.0.0）。mutmut 2.x 是**串行**的�
 无操作人时的 `401` 状态码改成 `402` 没有被断言；`audit_actor_name` /
 `audit_request_id` / `audit_ip_address` 三个辅助函数的非空返回路径没有用例。
 
+## 补测闭环实测（2026-11-30，jxccs）
+
+消化首轮夜跑自动建单的 Issue #55（`audit.py`，26 条）与 #56（`notifications.py`，45 条）：
+只补测试、不改 `backend/app/` 业务代码，清缓存后按 `setup.cfg` 完整重跑（守护用例集
+基线 1.7s，总耗时 3m51s；Timeout / Suspicious 均为 0）。
+
+| 文件 | 变异体 | Killed | Survived | 分数 |
+| --- | ---: | ---: | ---: | ---: |
+| `backend/app/services/audit.py` | 127 | 101 → 126 | 26 → 1 | 79.53% → 99.21% |
+| `backend/app/services/notifications.py` | 122 | 77 → 112 | 45 → 10 | 63.11% → 91.80% |
+| 合计 | 249 | 178 → 238 | 71 → 11 | **71.49% → 95.58%** |
+
+`.mutation-baseline.json` 同步棘轮到 95.58（killed 238 / survived 11 / total 249）。
+
+补齐的真实缺口（按行为聚类，用例在 `test_audit_payload_sanitization.py` 与
+`test_notification_router.py`，均已加入守护用例集）：
+
+- `audit.py`：敏感键屏蔽表 15 个词条逐个钉住（首轮 9 个词条没有用例）；None / 数值 /
+  布尔原样透传；字典超 50 键、列表超 20 项、字符串超 512 字符的截断边界与计数；
+  dict 与 list 合计的深度上限（列表分支的深度递增从未被约束）；`load_audit_logs_for_resources`
+  的空入参短路、查询形状（文本 ID、倒序、默认 `LIMIT 100`）、按 id 去重与倒序；掩码只保留
+  成对的真实引号。
+- `notifications.py`：飞书 / 钉钉 / 企微逐渠道分派到各自 URL 与各自消息体（首轮只跑过
+  wecom / email）；未配置渠道与未知渠道 skipped 且零请求；邮件三项前置条件缺一即 skipped
+  并给出原因码；邮件成功路径的 Subject / From / To / 正文与 SMTP 对话顺序（STARTTLS →
+  登录 → 发送，空密码传空串）；多渠道结果保序且单渠道失败不影响其余渠道；失败日志只含
+  原因码不含凭据；无 path 的 Webhook 地址规范化为 `scheme://host/`。
+
+### 剩余 11 条存活体的分类
+
+| 类别 | 条数 | 位置 | 处置 |
+| --- | ---: | --- | --- |
+| 等价变异体，已登记 `.equivalent-mutants.json` | 2 | `audit.py:131` `{"value": sanitized}` 不可达分支（equiv-001）；`notifications.py:131` From 兜底值，调用方前置条件保证不可达（equiv-002，待复核） | 下一轮起不再进 issue |
+| 等价但未登记 | 1 | `notifications.py:63` 注解 `\|` → `&`（PEP 563 下不求值） | 与同行的 `resource_id` 默认值变异同为 `Unknown`，三元组碰撞会连带豁免一条非等价体，按豁免格式 §4.4 整组不豁免 |
+| 日志文案 | 2 | `notifications.py:96` / `:109` | 不写文案断言；「日志含原因码、不含凭据」已由用例约束 |
+| 超时常量 | 2 | `notifications.py:104` / `:142` `timeout=15` | 不钉常量 |
+| 内部不变式的异常文案 | 2 | `notifications.py:126` / `:140` | 两处抛错经 `send_to_hr` 不可达（未知渠道、未配 SMTP 都走 skipped），不钉文案 |
+| 结构属性 / 附带默认值 | 2 | `notifications.py:58` `frozen=True`；`:63` `resource_id=None` 默认值 | 无消费方区分，不为分数写伪测试 |
+
+下一轮夜跑对 `notifications.py` 仍会生成一条 9 条存活体的补测 issue（与 open 状态的同名
+issue 去重，不重复建单）；这 9 条均属上表的噪声，是否整体豁免待维护者裁定。
+
 ## 实测踩坑
 
 mutmut 2.5.1：
