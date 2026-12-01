@@ -32,7 +32,7 @@ images:
     tag: ca51870ea0ae
   web:
     repository: ghcr.io/jaredshuai/hr-certflow-web
-    tag: 203045bdcb22
+    tag: d8c81cafd97c
 ingress:
   pathPrefix: /hr-certflow
   authPath: true
