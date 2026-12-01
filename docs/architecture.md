@@ -132,6 +132,28 @@ extra/contexts 中的敏感键（密码、证件号、手机号、文件内容�
 sdk 加载时序而丢失；从未初始化时整体 no-op。chart 侧 subPath 挂载不随 ConfigMap
 热更新，web Deployment pod 模板带内容校验和 annotation，配置变化即触发滚动更新。
 
+### Frontend 反馈小组件运行时挂载（可选，Item #137）
+
+公共反馈小组件沿用与 GlitchTip 完全一致的「运行时注入、公仓零泄漏」机制：镜像内
+`feedback-config.js` 只是空占位（`window.__FEEDBACK_CONFIG__ = {}`），由
+`headScripts` 在主 bundle 之前加载；启用时部署侧用 ConfigMap 以 subPath 覆盖该文件，
+注入 `{ feedbackWidgetUrl, feedbackAppId }`。入口 `app.tsx` 调用
+`utils/feedbackWidget.ts` 的 `initFeedbackWidgetRuntime`：
+
+- 地址为空/空白：直接返回，零 DOM 改动、零网络请求、零排障缓冲；
+- 地址安全校验：只允许以单个 `/` 开头的站内相对路径或 http/https 绝对地址，
+  `javascript:`、`data:`、协议相对 `//host`、`/\host`、带凭据 URL 一律拒绝；
+- 幂等挂载：已存在 `script[data-feedback-widget="true"]` 时不再插入，HMR 或重复
+  调用都不会产生多个 `<script>`；插入的脚本带 `async defer` 与 `data-app` 属性。
+
+启用时暴露只读排障上下文 `window.__FEEDBACK_CONTEXT__`，只含三项非敏感能力：
+`appId`、`getLastErrorId()`（最近一次 GlitchTip 上报的 eventId，未启用或无错误为
+`null`，由 `utils/glitchtip.ts` 记录 `captureException` 返回值）、
+`getRecentTraces()`（响应拦截器旁路记录的最近 5 条 `{ path, status, traceId,
+timestamp }` 环形缓冲）。记录只读取响应 URL 与 `traceparent` / `x-trace-id` 响应头，
+路径先剔除 origin/query/hash，绝不记录请求体、响应体、请求头凭据或任何 token。
+chart 侧同样用 checksum annotation 捕获 url/appId 变化并滚动更新 web Pod。
+
 ### Dify
 
 Dify is the shared AI workflow center for the MVP and near-term platform

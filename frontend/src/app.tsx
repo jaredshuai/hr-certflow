@@ -12,6 +12,7 @@ import { ErrorBoundary } from '@/components/ErrorBoundary';
 import { actorProvider } from '@/utils/actorProvider';
 import { isAuthError } from '@/utils/apiErrors';
 import { installAutofillGuard } from '@/utils/autofillGuard';
+import { initFeedbackWidgetRuntime, recordResponseTrace } from '@/utils/feedbackWidget';
 import { initGlitchtip } from '@/utils/glitchtip';
 import { resolveAppBase } from '@/utils/loginRedirect';
 import { setMessageInstance } from '@/utils/messageApi';
@@ -20,6 +21,10 @@ import { buildRequestHeaders, buildRequestId } from '@/utils/requestHeaders';
 // 错误监控在应用渲染前最早期接线：glitchtip-config.js 已先于主 bundle 执行，
 // 这里有 DSN 才初始化，未注入的环境完全静默、零副作用（Item #51）。
 initGlitchtip();
+
+// 反馈小组件运行时挂载（Item #137）：feedback-config.js 与监控配置同一套注入机制，
+// 地址为空时零 DOM/零请求；启用时插入独立 script 并暴露只读排障上下文。
+initFeedbackWidgetRuntime();
 
 const appTheme: ThemeConfig = {
   cssVar: true as any,
@@ -95,6 +100,14 @@ export const request: RequestConfig = {
       headers: buildRequestHeaders(config.headers, buildRequestId(), config.method),
     }),
   ],
+  responseInterceptors: [
+    // 反馈组件启用时顺手记一条轻量排障记录（path/status/traceId/时间），
+    // 只读响应头与 URL，绝不读取响应体；未启用时是 no-op（Item #137）。
+    (response: any) => {
+      recordResponseTrace(response);
+      return response;
+    },
+  ],
   errorConfig: {
     errorThrower: (response: any) => {
       const error: any = new Error(response?.data?.detail || '请求失败');
@@ -109,6 +122,10 @@ export const request: RequestConfig = {
     errorHandler: (error: unknown) => {
       if (isAuthError(error)) {
         actorProvider.handleAuthError(error);
+      }
+      // 失败响应同样进排障环（只读 status/headers/url），未启用时是 no-op。
+      if (error && typeof error === 'object' && 'response' in error) {
+        recordResponseTrace((error as { response?: unknown }).response);
       }
     },
   },

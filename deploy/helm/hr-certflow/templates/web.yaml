@@ -19,11 +19,16 @@ spec:
   template:
     metadata:
       # subPath 挂载不随 ConfigMap 更新热替换：把内容校验和放进 pod 模板，
-      # dsn/environment/release 任何一项变化都会触发滚动更新。
-      {{- if .Values.glitchtip.enabled }}
+      # dsn/environment/release 或反馈小组件 url/appId 任何一项变化都会触发滚动更新。
+      {{- if or .Values.glitchtip.enabled .Values.feedbackWidget.enabled }}
       annotations:
+        {{- if .Values.glitchtip.enabled }}
         # release 取解析后的生效值（含镜像 tag 回退），保证镜像 tag 变化时校验和翻转。
         checksum/glitchtip-config: {{ printf "%s|%s|%s" (.Values.glitchtip.dsn | default "") (.Values.glitchtip.environment | default "") (include "hr-certflow.glitchtipRelease" .) | sha256sum | quote }}
+        {{- end }}
+        {{- if .Values.feedbackWidget.enabled }}
+        checksum/feedback-config: {{ printf "%s|%s" (.Values.feedbackWidget.url | default "") (.Values.feedbackWidget.appId | default "") | sha256sum | quote }}
+        {{- end }}
       {{- end }}
       labels:
         {{- include "hr-certflow.selectorLabels" . | nindent 8 }}
@@ -52,20 +57,35 @@ spec:
             periodSeconds: 20
           resources:
             {{- toYaml .Values.web.resources | nindent 12 }}
-          {{- if .Values.glitchtip.enabled }}
+          {{- if or .Values.glitchtip.enabled .Values.feedbackWidget.enabled }}
           volumeMounts:
+            {{- if .Values.glitchtip.enabled }}
             - name: glitchtip-config
               # subPath 只覆盖这一个文件，镜像内其余静态资源不受影响；
               # nginx 已对该路径返回 no-store，更新 ConfigMap 后浏览器即取新值。
               mountPath: /usr/share/nginx/html/glitchtip-config.js
               subPath: glitchtip-config.js
               readOnly: true
+            {{- end }}
+            {{- if .Values.feedbackWidget.enabled }}
+            - name: feedback-config
+              mountPath: /usr/share/nginx/html/feedback-config.js
+              subPath: feedback-config.js
+              readOnly: true
+            {{- end }}
           {{- end }}
-      {{- if .Values.glitchtip.enabled }}
+      {{- if or .Values.glitchtip.enabled .Values.feedbackWidget.enabled }}
       volumes:
+        {{- if .Values.glitchtip.enabled }}
         - name: glitchtip-config
           configMap:
             name: {{ include "hr-certflow.fullname" . }}-web-glitchtip
+        {{- end }}
+        {{- if .Values.feedbackWidget.enabled }}
+        - name: feedback-config
+          configMap:
+            name: {{ include "hr-certflow.fullname" . }}-web-feedback
+        {{- end }}
       {{- end }}
 ---
 apiVersion: v1
