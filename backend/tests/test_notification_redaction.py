@@ -141,6 +141,16 @@ def test_sanitize_webhook_url_invalid_input(url: str) -> None:
     assert _sanitize_webhook_url(url, channel="wecom") == "invalid-webhook-url"
 
 
+@pytest.mark.parametrize(
+    "url",
+    ["https://qyapi.weixin.qq.com", "https://qyapi.weixin.qq.com?key=abc", "https://qyapi.weixin.qq.com/"],
+    ids=["no-path", "query-only", "explicit-root"],
+)
+def test_sanitize_webhook_url_without_path_targets_the_root(url: str) -> None:
+    # 没有 path 的地址仍给出 scheme+host+/，落库的 target 不因空 path 拼坏。
+    assert _sanitize_webhook_url(url, channel="wecom") == "https://qyapi.weixin.qq.com/"
+
+
 # --- _send_webhook：结果只含原因码与脱敏 target --------------------------------
 
 
@@ -436,3 +446,16 @@ def test_sanitize_audit_payload_masks_nested_failure_results() -> None:
     text = json.dumps(sanitized, ensure_ascii=False)
     assert SECRET_KEY not in text
     assert "key=***" in text
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ('{"token": "", "x": 1}', '{"token": "***", "x": 1}'),
+        ("token=XabcX", "token=***"),
+    ],
+    ids=["empty-quoted-value-keeps-quotes", "x-wrapped-value-is-not-quoted"],
+)
+def test_sanitize_audit_payload_keeps_quotes_only_for_genuinely_quoted_values(value: str, expected: str) -> None:
+    # 掩码两侧只放回成对的真实引号（空串的一对引号也算），首尾同为其它字符的值不留首尾字符。
+    assert sanitize_audit_payload(value) == expected
