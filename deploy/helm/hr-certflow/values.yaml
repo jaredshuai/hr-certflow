@@ -125,6 +125,16 @@ glitchtip:
   environment: ""
   release: ""
 
+# 公共反馈小组件运行时注入（公仓默认关闭，url/appId 恒为空）。
+# 启用时由部署侧私有 values overlay 覆盖：enabled=true 并提供脚本地址与应用标识，
+# chart 据此生成 ConfigMap 并以 subPath 覆盖 web 镜像内的 feedback-config.js 占位文件。
+# url 允许站内相对路径（以单个 `/` 开头）或 http/https 绝对地址；前端会拒绝
+# javascript:/data:/协议相对等非法值，未启用或地址非法时零 DOM、零网络请求。
+feedbackWidget:
+  enabled: false
+  url: ""
+  appId: ""
+
 # 可选只读 Prometheus 端点。默认全关，普通 helm template 不增加 Service、注解或环境变量。
 # 抓取网段由集群侧注入，这里保持为空。公开 Ingress 不转发 /_internal/metrics。
 # metrics.ingress 是独立的 Exact 路径 Ingress，只有同时提供 className 与 host 才允许打开。

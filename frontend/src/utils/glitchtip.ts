@@ -24,7 +24,8 @@ type CaptureHint = {
 
 type SentryLike = {
   init?: (options: Record<string, unknown>) => void;
-  captureException?: (error: unknown, hint?: CaptureHint) => void;
+  // @sentry/browser 的 captureException 返回 eventId 字符串；桩实现可返回 void。
+  captureException?: (error: unknown, hint?: CaptureHint) => string | void;
 };
 
 declare global {
@@ -274,15 +275,37 @@ type GlitchtipState = {
   initialized: boolean;
   sentry: SentryLike | undefined;
   pending: PendingReport[];
+  // 最近一次真正交给 sdk 的 eventId，供 window.__FEEDBACK_CONTEXT__.getLastErrorId()
+  // 只读排障使用（Item #137）；绝不暴露异常内容本身。
+  lastEventId: string | null;
 };
 
-const state: GlitchtipState = { initialized: false, sentry: undefined, pending: [] };
+const state: GlitchtipState = {
+  initialized: false,
+  sentry: undefined,
+  pending: [],
+  lastEventId: null,
+};
 
 /** 单测专用：重置模块级初始化状态。生产代码不得调用。 */
 export function resetGlitchtipForTests(): void {
   state.initialized = false;
   state.sentry = undefined;
   state.pending = [];
+  state.lastEventId = null;
+}
+
+/** 最近一次错误上报的 eventId；未启用监控或尚未上报过时为 null。 */
+export function getLastGlitchtipEventId(): string | null {
+  return state.lastEventId;
+}
+
+function captureWithEventId(sentry: SentryLike, error: unknown, hint?: CaptureHint): void {
+  if (!sentry.captureException) return;
+  const eventId = sentry.captureException(error, hint);
+  if (typeof eventId === 'string' && eventId) {
+    state.lastEventId = eventId;
+  }
 }
 
 /** sdk 就绪后把缓冲期内积累的上报按原顺序补发，之后上报走直通。 */
@@ -295,7 +318,7 @@ export function flushPendingGlitchtipReports(sentry: SentryLike): void {
   const queued = state.pending;
   state.pending = [];
   for (const item of queued) {
-    sentry.captureException(item.error, item.hint);
+    captureWithEventId(sentry, item.error, item.hint);
   }
 }
 
@@ -360,7 +383,7 @@ export async function reportErrorToGlitchtip(
   const captureHint = captureHintFrom(hint);
   const sentry = state.sentry;
   if (sentry?.captureException) {
-    sentry.captureException(error, captureHint);
+    captureWithEventId(sentry, error, captureHint);
     return;
   }
   if (!state.initialized) return;

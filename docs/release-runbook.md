@@ -295,6 +295,29 @@ ConfigMap 的挂载，手工 kubectl create 无法生效；chart 开启后 Confi
 未启用时占位文件为空对象，前端静默跳过初始化，dev/release 镜像内容完全一致，
 不受注入与否影响。
 
+## 公共反馈小组件运行时注入（可选）
+
+与 GlitchTip 同一套契约：公仓 values 里 `feedbackWidget.enabled` 恒为 `false`，
+`url` / `appId` 恒为空；真实脚本地址与应用标识由 infra 在 Argo CD Application 上
+通过仓库外私有 values 源注入。
+
+- **正轨**（仅为字段示例，具体值由 infra 决定）：
+
+  ```yaml
+  feedbackWidget:
+    enabled: true
+    url: "/feedback-dev/widget.js"   # 站内相对路径，或 http/https 绝对地址
+    appId: "hr-certflow-dev"
+  ```
+
+  chart 据此生成 `<release>-web-feedback` ConfigMap，并以 subPath 覆盖 web 镜像内的
+  `feedback-config.js` 占位文件；url/appId 变化被 checksum annotation 捕获，滚动更新
+  web Pod 使新配置生效。nginx 对该文件返回 `Cache-Control: no-store`。
+
+- 未启用时占位文件为空对象，前端不插入任何 `<script>`、不发任何请求，也不暴露
+  `window.__FEEDBACK_CONTEXT__`。地址若未通过安全校验（非单斜杠相对路径、非
+  http/https，或带凭据），同样按关闭处理并在控制台无副作用地跳过。
+
 ## Environment Data Policy
 
 Dev may contain smoke-test uploads, AI extraction samples, and manually created
