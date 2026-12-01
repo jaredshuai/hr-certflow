@@ -29,7 +29,7 @@ config:
 images:
   api:
     repository: ghcr.io/jaredshuai/hr-certflow-api
-    tag: ca51870ea0ae
+    tag: d8c81cafd97c
   web:
     repository: ghcr.io/jaredshuai/hr-certflow-web
     tag: d8c81cafd97c
