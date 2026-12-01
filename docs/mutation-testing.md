@@ -230,15 +230,16 @@ lazypack-discipline `9746a99`（@version 1.0.0）。mutmut 2.x 是**串行**的�
 
 | 类别 | 条数 | 位置 | 处置 |
 | --- | ---: | --- | --- |
-| 等价变异体，已登记 `.equivalent-mutants.json` | 2 | `audit.py:131` `{"value": sanitized}` 不可达分支（equiv-001）；`notifications.py:131` From 兜底值，调用方前置条件保证不可达（equiv-002，待复核） | 下一轮起不再进 issue |
-| 等价但未登记 | 1 | `notifications.py:63` 注解 `\|` → `&`（PEP 563 下不求值） | 与同行的 `resource_id` 默认值变异同为 `Unknown`，三元组碰撞会连带豁免一条非等价体，按豁免格式 §4.4 整组不豁免 |
+| 等价变异体，已登记 `.equivalent-mutants.json` | 1 | `audit.py:131` `{"value": sanitized}` 不可达分支（equiv-001） | 下一轮起不再进 issue |
+| 等价但未登记 | 2 | `notifications.py:131` From 兜底值：只在 `send_to_hr` 的 mail_from 前置条件下不可达，复核确认后再登记；`:63` 注解 `\|` → `&`（PEP 563 下不求值）：与同行的 `resource_id` 默认值变异同为 `Unknown`，三元组碰撞会连带豁免一条非等价体，按豁免格式 §4.4 整组不豁免 | 保留为存活 |
 | 日志文案 | 2 | `notifications.py:96` / `:109` | 不写文案断言；「日志含原因码、不含凭据」已由用例约束 |
 | 超时常量 | 2 | `notifications.py:104` / `:142` `timeout=15` | 不钉常量 |
 | 内部不变式的异常文案 | 2 | `notifications.py:126` / `:140` | 两处抛错经 `send_to_hr` 不可达（未知渠道、未配 SMTP 都走 skipped），不钉文案 |
 | 结构属性 / 附带默认值 | 2 | `notifications.py:58` `frozen=True`；`:63` `resource_id=None` 默认值 | 无消费方区分，不为分数写伪测试 |
 
-下一轮夜跑对 `notifications.py` 仍会生成一条 9 条存活体的补测 issue（与 open 状态的同名
-issue 去重，不重复建单）；这 9 条均属上表的噪声，是否整体豁免待维护者裁定。
+下一轮夜跑 `notifications.py` 仍有 10 条存活体进入补测计划：没有同名 open issue 时新建一条
+（本变更随 PR 合入关闭 #56 后即是如此），已有则跳过、只更新队列文件。这 10 条均属上表的
+噪声或前置条件下等价，是否豁免待维护者裁定。
 
 ## 实测踩坑
 

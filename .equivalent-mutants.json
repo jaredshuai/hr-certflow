@@ -10,16 +10,6 @@
       "exemptedBy": "jaredshuai",
       "exemptedAt": "2026-12-01T03:10:00Z",
       "reviewRequired": false
-    },
-    {
-      "id": "equiv-002",
-      "file": "backend/app/services/notifications.py",
-      "line": 131,
-      "mutationType": "KeywordArgument",
-      "reason": "_send_email 把 From 设为 mail_from or \"\"，兜底值只在 mail_from 为空时生效；唯一调用方 send_to_hr（同文件第 81 行）要求 mail_from 非空才调用 _send_email，否则记 skipped/smtp_missing_or_no_recipients，所以兜底值 \"\" 与 \"XXXX\" 对任何经 send_to_hr 的输入都不可区分。若新增绕过 send_to_hr 直接调用 _send_email 的路径，或放宽该前置条件，本条目须重审。",
-      "exemptedBy": "jaredshuai",
-      "exemptedAt": "2026-12-01T03:10:00Z",
-      "reviewRequired": true
     }
   ]
 }

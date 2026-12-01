@@ -44,25 +44,29 @@ WEBHOOKS = {
 WEBHOOK_CHANNELS = list(WEBHOOKS)
 
 
-class _RecordingWebhookClient:
-    """``httpx.Client`` 替身：不发包，记下每次 post 的 URL 与 JSON 体并返回 200。"""
+class _WebhookRecorder:
+    """``httpx.Client`` 替身：不发包，记下每次 post 的 URL 与 JSON 体，按 ``status_code`` 回上游状态码。"""
 
-    def __init__(self, posts: list[dict[str, object]]) -> None:
-        self._posts = posts
+    def __init__(self) -> None:
+        self.posts: list[dict[str, object]] = []
+        self.status_code = 200
 
-    def __enter__(self) -> _RecordingWebhookClient:
+    def client(self, **_kwargs: object) -> _WebhookRecorder:
+        return self
+
+    def __enter__(self) -> _WebhookRecorder:
         return self
 
     def __exit__(self, *_args: object) -> bool:
         return False
 
     def post(self, url: str, *, json: object) -> httpx.Response:
-        self._posts.append({"url": url, "json": json})
-        return httpx.Response(200, request=httpx.Request("POST", url))
+        self.posts.append({"url": url, "json": json})
+        return httpx.Response(self.status_code, request=httpx.Request("POST", url))
 
 
 class _FailingWebhookClient:
-    """``httpx.Client`` 替身：post 直接抛出给定异常（模拟上游 4xx/5xx 或网络故障）。"""
+    """``httpx.Client`` 替身：post 直接抛出传输层异常（连接被拒、超时等，响应还没拿到）。"""
 
     def __init__(self, exc: Exception) -> None:
         self._exc = exc
@@ -102,11 +106,11 @@ class _RecordingSmtp:
 
 
 @pytest.fixture()
-def webhook_posts(monkeypatch) -> list[dict[str, object]]:
-    """把 ``httpx.Client`` 换成返回 200 的替身；返回值是本用例里全部 post 调用的记录。"""
-    posts: list[dict[str, object]] = []
-    monkeypatch.setattr(notifications_module.httpx, "Client", lambda **_kwargs: _RecordingWebhookClient(posts))
-    return posts
+def webhook(monkeypatch) -> _WebhookRecorder:
+    """把 ``httpx.Client`` 换成不发包的替身（默认回 200），记录每次 post 的 URL、JSON 体与状态码。"""
+    recorder = _WebhookRecorder()
+    monkeypatch.setattr(notifications_module.httpx, "Client", recorder.client)
+    return recorder
 
 
 @pytest.fixture()
@@ -131,47 +135,55 @@ def _settings_with_webhooks(*configured: str) -> Settings:
     return Settings(**{f"{channel}_webhook_url": WEBHOOKS[channel]["url"] for channel in configured})
 
 
-def _http_status_error(url: str) -> httpx.HTTPStatusError:
-    request = httpx.Request("POST", url)
-    response = httpx.Response(404, request=request)
-    return httpx.HTTPStatusError(f"Client error '404 Not Found' for url '{url}'", request=request, response=response)
-
-
 # --- Webhook 渠道分派 ---------------------------------------------------------
 
 
 @pytest.mark.parametrize("channel", WEBHOOK_CHANNELS)
 def test_send_to_hr_delivers_each_webhook_channel_to_its_own_url_with_its_payload(
-    webhook_posts: list[dict[str, object]], channel: str
+    webhook: _WebhookRecorder, channel: str
 ) -> None:
     settings = _settings_with_webhooks(*WEBHOOK_CHANNELS)
 
     results = NotificationRouter(settings).send_to_hr(_message(), [channel])
 
     assert results == [{"channel": channel, "status": "sent", "target": WEBHOOKS[channel]["target"]}]
-    assert webhook_posts == [{"url": WEBHOOKS[channel]["url"], "json": WEBHOOKS[channel]["payload"]}]
+    assert webhook.posts == [{"url": WEBHOOKS[channel]["url"], "json": WEBHOOKS[channel]["payload"]}]
 
 
 @pytest.mark.parametrize("channel", WEBHOOK_CHANNELS)
-def test_send_to_hr_skips_webhook_channel_without_configured_url(
-    webhook_posts: list[dict[str, object]], channel: str
-) -> None:
+def test_send_to_hr_skips_webhook_channel_without_configured_url(webhook: _WebhookRecorder, channel: str) -> None:
     # 别的渠道都配好了：未配置的渠道不能借用别家的地址发出去，也不发起任何请求。
     settings = _settings_with_webhooks(*(name for name in WEBHOOK_CHANNELS if name != channel))
 
     results = NotificationRouter(settings).send_to_hr(_message(), [channel])
 
     assert results == [{"channel": channel, "status": "skipped"}]
-    assert webhook_posts == []
+    assert webhook.posts == []
 
 
-def test_send_to_hr_reports_unknown_channel_as_skipped(webhook_posts: list[dict[str, object]]) -> None:
+def test_send_to_hr_reports_unknown_channel_as_skipped(webhook: _WebhookRecorder) -> None:
     settings = _settings_with_webhooks(*WEBHOOK_CHANNELS)
 
     results = NotificationRouter(settings).send_to_hr(_message(), ["sms"])
 
     assert results == [{"channel": "sms", "status": "skipped"}]
-    assert webhook_posts == []
+    assert webhook.posts == []
+
+
+@pytest.mark.parametrize("status_code", [404, 503], ids=["404", "503"])
+def test_send_to_hr_reports_non_2xx_webhook_response_as_http_status_code(
+    webhook: _WebhookRecorder, status_code: int
+) -> None:
+    # 上游回 4xx/5xx：raise_for_status() 抛出的异常文本带完整 URL（含凭据），结果里只能有状态码原因码与脱敏 target。
+    webhook.status_code = status_code
+    settings = _settings_with_webhooks("wecom")
+
+    results = NotificationRouter(settings).send_to_hr(_message(), ["wecom"])
+
+    expected_error = f"WEBHOOK_HTTP_{status_code}"
+    assert results == [
+        {"channel": "wecom", "status": "failed", "error": expected_error, "target": WEBHOOKS["wecom"]["target"]}
+    ]
 
 
 # --- 邮件渠道 ----------------------------------------------------------------
@@ -262,15 +274,14 @@ def test_send_to_hr_keeps_result_order_and_dispatches_remaining_channels_after_a
 
 
 def test_failure_log_carries_the_reason_code_but_never_the_webhook_credentials(
-    monkeypatch, caplog: pytest.LogCaptureFixture
+    webhook: _WebhookRecorder, caplog: pytest.LogCaptureFixture
 ) -> None:
-    url = WEBHOOKS["wecom"]["url"]
-    monkeypatch.setattr(
-        notifications_module.httpx, "Client", lambda **_kwargs: _FailingWebhookClient(_http_status_error(url))
-    )
+    # 走真实的 raise_for_status()：它的异常文本带完整 URL（含 key），日志里只能留下原因码。
+    webhook.status_code = 404
+    settings = _settings_with_webhooks("wecom")
 
     with caplog.at_level(logging.WARNING, logger="app.services.notifications"):
-        NotificationRouter(Settings(wecom_webhook_url=url)).send_to_hr(_message(), ["wecom"])
+        NotificationRouter(settings).send_to_hr(_message(), ["wecom"])
 
     assert "WEBHOOK_HTTP_404" in caplog.text
     assert "wecom-key" not in caplog.text
