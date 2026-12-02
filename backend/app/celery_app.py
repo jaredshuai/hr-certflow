@@ -1,12 +1,26 @@
 from __future__ import annotations
 
+import atexit
 from functools import lru_cache
 
 from celery import Celery
 from celery.schedules import crontab
+from celery.signals import (
+    after_setup_logger,
+    after_setup_task_logger,
+    beat_init,
+    worker_process_init,
+    worker_process_shutdown,
+)
 from kombu import Exchange, Queue
 
 from app.core.config import get_settings
+from app.core.telemetry import (
+    configure_celery_beat_telemetry,
+    configure_celery_worker_telemetry,
+    install_trace_logging,
+    shutdown_telemetry,
+)
 
 
 @lru_cache
@@ -83,4 +97,50 @@ def get_celery_app() -> Celery:
     return app
 
 
+# --------------------------------------------------------------------------- #
+# Fork-safe tracing hooks
+# --------------------------------------------------------------------------- #
+# The prefork parent must never create the SDK's BatchSpanProcessor export
+# thread: a thread inherited across fork can deadlock or lose the lock. These
+# signals fire in the child after fork (worker) or in the single beat process,
+# so the provider, instrumentors, and trace-aware log filters are created
+# exactly where they run.
+@worker_process_init.connect(weak=False)
+def _init_worker_telemetry(**_kwargs: object) -> None:
+    configure_celery_worker_telemetry()
+
+
+@worker_process_shutdown.connect(weak=False)
+def _shutdown_worker_telemetry(**_kwargs: object) -> None:
+    shutdown_telemetry()
+
+
+# Celery installs or rebuilds the ``celery.task`` handler after the worker
+# starts and sets that logger to propagate=False. Re-run the idempotent
+# wrapper whenever those loggers are configured so task logs keep trace_id=.
+@after_setup_logger.connect(weak=False)
+def _refresh_logger_telemetry(**_kwargs: object) -> None:
+    install_trace_logging()
+
+
+@after_setup_task_logger.connect(weak=False)
+def _refresh_task_logger_telemetry(**_kwargs: object) -> None:
+    install_trace_logging()
+
+
+@beat_init.connect(weak=False)
+def _init_beat_telemetry(**_kwargs: object) -> None:
+    global _BEAT_SHUTDOWN_REGISTERED
+    if configure_celery_beat_telemetry() is not None and not _BEAT_SHUTDOWN_REGISTERED:
+        # Celery has no beat_shutdown signal. This is our own bounded flush
+        # (not the SDK's 30s atexit hook), so a dead collector costs at most 2s.
+        atexit.register(_shutdown_beat_telemetry)
+        _BEAT_SHUTDOWN_REGISTERED = True
+
+
+def _shutdown_beat_telemetry() -> None:
+    shutdown_telemetry(timeout_seconds=2.0)
+
+
+_BEAT_SHUTDOWN_REGISTERED = False
 celery_app = get_celery_app()

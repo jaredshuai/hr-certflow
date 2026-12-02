@@ -8,6 +8,7 @@ from sqlalchemy import or_, select
 from sqlalchemy.orm import Session, selectinload
 
 from app.core.config import Settings
+from app.core.telemetry import business_span
 from app.domain.enums import CertificateStatus, EmploymentStatus, ReminderEventType, ReminderTaskStatus
 from app.models import Employee, EmployeeCertificate, ReminderEvent, ReminderPolicy, ReminderTask
 from app.services.audit import record_audit
@@ -127,6 +128,16 @@ def _window_policy_for_certificate(
 
 
 def dispatch_due_reminder_notifications(
+    db: Session,
+    settings: Settings,
+    *,
+    today: date | None = None,
+) -> int:
+    with business_span("reminder.dispatch", {"task.name": "reminder_dispatch"}):
+        return _dispatch_due_reminder_notifications_impl(db, settings, today=today)
+
+
+def _dispatch_due_reminder_notifications_impl(
     db: Session,
     settings: Settings,
     *,

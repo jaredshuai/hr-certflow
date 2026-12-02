@@ -1,3 +1,4 @@
+{{- include "hr-certflow.otel.validate" . -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -45,9 +46,14 @@ spec:
                 name: {{ include "hr-certflow.fullname" . }}-config
             - secretRef:
                 name: {{ .Values.runtimeSecretName }}
-          {{- if .Values.metrics.enabled }}
+          {{- if or .Values.metrics.enabled .Values.otel.enabled }}
           env:
+            {{- if .Values.metrics.enabled }}
             {{- include "hr-certflow.metrics.env" . | nindent 12 }}
+            {{- end }}
+            {{- if .Values.otel.enabled }}
+            {{- include "hr-certflow.otel.env" (dict "root" . "serviceName" .Values.otel.apiServiceName) | nindent 12 }}
+            {{- end }}
           {{- end }}
           readinessProbe:
             httpGet:

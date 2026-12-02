@@ -65,6 +65,14 @@ class Settings(BaseSettings):
     metrics_enabled: bool = False
     metrics_allowed_cidrs: str = ""
     metrics_trusted_proxy_cidrs: str = ""
+    # Opt-in OpenTelemetry tracing. Both the switch and an OTLP endpoint are
+    # required; the service name defaults are filled per process role in
+    # app.core.telemetry (api / worker / beat).
+    otel_enabled: bool = False
+    otel_service_name: str = ""
+    otel_exporter_otlp_endpoint: str = ""
+    otel_exporter_otlp_traces_endpoint: str = ""
+    otel_deployment_environment: str = ""
     auth_required: bool = False
     # AUTH_REQUIRED=false 时（仅 local/dev）所有请求都记在这个固定操作人名下，请求无法覆盖。
     dev_operator_name: str = Field(default="dev-unauthenticated", min_length=1, max_length=128)

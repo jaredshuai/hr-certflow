@@ -43,5 +43,9 @@ spec:
                 name: {{ include "hr-certflow.fullname" . }}-config
             - secretRef:
                 name: {{ .Values.runtimeSecretName }}
+          {{- if .Values.otel.enabled }}
+          env:
+            {{- include "hr-certflow.otel.env" (dict "root" . "serviceName" .Values.otel.beatServiceName) | nindent 12 }}
+          {{- end }}
           resources:
             {{- toYaml .Values.beat.resources | nindent 12 }}

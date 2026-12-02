@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import contextvars
 import json
+from collections.abc import Callable
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from typing import Any
@@ -20,12 +22,18 @@ from app.api.router import api_router
 from app.api.routes import internal
 from app.core.config import get_settings, validate_auth_settings
 from app.core.metrics import install_metrics
+from app.core.telemetry import configure_telemetry, shutdown_telemetry_for_app
 from app.db.base import Base
 from app.db.session import get_engine
 
 # 仅这些路径精确绕过认证:Kubernetes 探针没有操作人,
 # 若走认证会 401 导致 Pod 不 Ready。绝不允许通配 /api/v1/* 豁免。
 AUTH_BYPASS_PATHS: frozenset[str] = frozenset({"/_internal/healthz"})
+
+def _run_with_context(func: Callable[[], Any]) -> Any:
+    """Run ``func`` with an explicit copy of the active contextvars."""
+
+    return contextvars.copy_context().run(func)
 
 
 async def _send_json(send: Send, status: int, payload: dict[str, Any], request_id: str) -> None:
@@ -65,7 +73,12 @@ class RequestContextMiddleware:
             path = request.url.path
             if path not in AUTH_BYPASS_PATHS and not is_access_route(path):
                 try:
-                    principal = await run_in_threadpool(current_principal)
+                    # Copy the active span context into the worker thread so a
+                    # principal lookup keeps its trace even on thread pools
+                    # that do not propagate contextvars themselves.
+                    principal: Any = await run_in_threadpool(
+                        _run_with_context, current_principal
+                    )
                 except AccessError as exc:
                     detail = dict(exc.detail) if isinstance(exc.detail, dict) else {"code": exc.code}
                     if exc.status_code == 401:
@@ -118,7 +131,11 @@ def _with_request_id(send: Send, request_id: str) -> Send:
     return send_with_request_id
 
 
-def create_app() -> FastAPI:
+def create_app(
+    *,
+    span_exporter: Any | None = None,
+    telemetry_engine: Any | None = None,
+) -> FastAPI:
     settings = get_settings()
 
     @asynccontextmanager
@@ -132,7 +149,12 @@ def create_app() -> FastAPI:
                     f"auto_create_tables is set but app_env={settings.app_env!r}; "
                     "non-local environments must use Alembic migrations"
                 )
-        yield
+        try:
+            yield
+        finally:
+            # One bounded shutdown per process; the SDK's atexit hook is off.
+            # Only the app that configured tracing may tear it down.
+            shutdown_telemetry_for_app(app)
 
     app = FastAPI(title=settings.app_name, lifespan=lifespan)
     app.add_middleware(RequestContextMiddleware)
@@ -186,6 +208,10 @@ def create_app() -> FastAPI:
     # Added last so the scrape gate is the outermost middleware, ahead of CORS
     # and the auth PEP. Business routes still pass through both unchanged.
     install_metrics(app, settings)
+    # Tracing is opt-in and no-ops unless OTEL_ENABLED is true and an endpoint
+    # exists (or a test injects an exporter). It is installed last, so the
+    # server span wraps the scrape gate and the auth PEP.
+    configure_telemetry(app, settings, span_exporter=span_exporter, engine=telemetry_engine)
     return app
 
 

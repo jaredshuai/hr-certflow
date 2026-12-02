@@ -149,6 +149,18 @@ metrics:
     className: ""
     host: ""
 
+# Opt-in OpenTelemetry tracing. Off by default: a default helm template emits
+# no OTEL_* environment variables. Enable only from a deployment-side values
+# overlay and point otlpEndpoint at an internal collector (never commit real
+# internal addresses to this public chart).
+otel:
+  enabled: false
+  otlpEndpoint: ""
+  deploymentEnvironment: ""
+  apiServiceName: hr-certflow-api
+  workerServiceName: hr-certflow-worker
+  beatServiceName: hr-certflow-beat
+
 ingress:
   enabled: true
   className: traefik

@@ -9,6 +9,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from app.core.config import Settings
+from app.core.telemetry import business_span, mark_span_error
 
 logger = logging.getLogger(__name__)
 
@@ -69,32 +70,37 @@ class NotificationRouter:
 
     def send_to_hr(self, message: NotificationMessage, channels: list[str]) -> list[dict]:
         results: list[dict] = []
-        for channel in channels:
-            try:
-                if channel == "wecom" and self.settings.wecom_webhook_url:
-                    results.append(self._send_webhook(channel, str(self.settings.wecom_webhook_url), message))
-                elif channel == "feishu" and self.settings.feishu_webhook_url:
-                    results.append(self._send_webhook(channel, str(self.settings.feishu_webhook_url), message))
-                elif channel == "dingtalk" and self.settings.dingtalk_webhook_url:
-                    results.append(self._send_webhook(channel, str(self.settings.dingtalk_webhook_url), message))
-                elif channel == "email":
-                    if self.settings.smtp_host and self.settings.mail_from and message.recipients:
-                        results.append(self._send_email(message))
+        with business_span(
+            "notification.send", {"batch.size": len(channels)}
+        ) as span:
+            for channel in channels:
+                try:
+                    if channel == "wecom" and self.settings.wecom_webhook_url:
+                        results.append(self._send_webhook(channel, str(self.settings.wecom_webhook_url), message))
+                    elif channel == "feishu" and self.settings.feishu_webhook_url:
+                        results.append(self._send_webhook(channel, str(self.settings.feishu_webhook_url), message))
+                    elif channel == "dingtalk" and self.settings.dingtalk_webhook_url:
+                        results.append(self._send_webhook(channel, str(self.settings.dingtalk_webhook_url), message))
+                    elif channel == "email":
+                        if self.settings.smtp_host and self.settings.mail_from and message.recipients:
+                            results.append(self._send_email(message))
+                        else:
+                            results.append(
+                                {
+                                    "channel": "email",
+                                    "status": "skipped",
+                                    "reason": "smtp_missing_or_no_recipients",
+                                }
+                            )
                     else:
-                        results.append(
-                            {
-                                "channel": "email",
-                                "status": "skipped",
-                                "reason": "smtp_missing_or_no_recipients",
-                            }
-                        )
-                else:
-                    results.append({"channel": channel, "status": "skipped"})
-            except Exception as exc:
-                code = _delivery_error_code(exc)
-                # 只记原因码，不打 str(exc)/堆栈：异常文本含 Webhook 凭据。
-                logger.warning("Notification delivery failed: channel=%s code=%s", channel, code)
-                results.append({"channel": channel, "status": "failed", "error": code})
+                        results.append({"channel": channel, "status": "skipped"})
+                except Exception as exc:
+                    code = _delivery_error_code(exc)
+                    # 只记原因码，不打 str(exc)/堆栈：异常文本含 Webhook 凭据。
+                    logger.warning("Notification delivery failed: channel=%s code=%s", channel, code)
+                    results.append({"channel": channel, "status": "failed", "error": code})
+            if any(result.get("status") == "failed" for result in results):
+                mark_span_error(span)
         return results
 
     def _send_webhook(self, channel: str, webhook_url: str, message: NotificationMessage) -> dict:

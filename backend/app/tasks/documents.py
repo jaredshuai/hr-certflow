@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session
 
 from app.celery_app import celery_app
 from app.core.config import get_settings
+from app.core.telemetry import business_span, mark_span_error
 from app.db.session import SessionLocal
 from app.domain.enums import DocumentStatus
 from app.models import CertificateDocument
@@ -78,66 +79,81 @@ def run_certificate_recognition(
     - httpx.HTTPError 原样抛,触发 Celery autoretry。
     - 领域异常 → 标 FAILED。
     """
-    db = SessionLocal()
-    try:
-        # 幂等检查:已被处理则跳过（防止重复派发浪费 Dify 额度）
-        document = db.get(CertificateDocument, document_id)
-        if not document:
-            return {"error": "document_not_found", "document_id": document_id}
-        if document.status in {DocumentStatus.PENDING_REVIEW, DocumentStatus.CONFIRMED}:
-            return {"skipped": True, "status": document.status.value, "reason": "already_processed"}
+    with business_span(
+        "task.document_recognize", {"task.name": "document_recognize"}
+    ) as span:
+        db = SessionLocal()
+        try:
+            # 幂等检查:已被处理则跳过（防止重复派发浪费 Dify 额度）
+            document = db.get(CertificateDocument, document_id)
+            if not document:
+                mark_span_error(span)
+                return {"error": "document_not_found", "document_id": document_id}
+            if document.status in {DocumentStatus.PENDING_REVIEW, DocumentStatus.CONFIRMED}:
+                return {"skipped": True, "status": document.status.value, "reason": "already_processed"}
 
-        result = run_recognition(
-            db,
-            document_id=UUID(document_id),
-            user=user,
-            context=RecognitionContext(actor_name=user, actor_source=actor_source),
-        )
-        return {"document_id": document_id, "ai_result_id": str(result.ai_result.id)}
+            result = run_recognition(
+                db,
+                document_id=UUID(document_id),
+                user=user,
+                context=RecognitionContext(actor_name=user, actor_source=actor_source),
+            )
+            return {"document_id": document_id, "ai_result_id": str(result.ai_result.id)}
 
-    except (RecognitionDocumentNotFoundError, RecognitionInvalidStateError) as exc:
-        # 不可识别状态:不标 FAILED（状态本就非 PARSING）,记录并返回
-        logger.warning("Recognition skipped for %s: %s", document_id, exc)
-        return {"error": str(exc), "document_id": document_id}
-    except RecognitionServiceError as exc:
-        # 门禁失败/提取异常:标 FAILED
-        logger.warning("Recognition failed for %s: %s", document_id, exc)
-        return _mark_failed_or_skip(
-            db, document_id=document_id, user=user, actor_source=actor_source, reason=str(exc)
-        )
-    except httpx.HTTPError as exc:
-        # 网络异常:未到重试上限时原样抛,触发 Celery autoretry_for=(httpx.HTTPError,);
-        # 最后一次仍失败则落 FAILED,避免原件永久停在识别中。
-        if self.request.retries < self.max_retries:
-            raise
-        db.rollback()
-        reason = f"识别服务网络异常，已重试 {self.max_retries} 次：{exc.__class__.__name__}"
-        return _mark_failed_or_skip(
-            db, document_id=document_id, user=user, actor_source=actor_source, reason=reason
-        )
-    except Exception:
-        # 兜底:未预期的异常标 FAILED,原始细节只记详细日志便于排查（S-07）
-        db.rollback()
-        logger.exception("Unexpected error recognizing document %s", document_id)
-        return _mark_failed_or_skip(
-            db, document_id=document_id, user=user, actor_source=actor_source, reason=RECOGNITION_FAILED_REASON
-        )
-    finally:
-        db.close()
+        except (RecognitionDocumentNotFoundError, RecognitionInvalidStateError) as exc:
+            # 不可识别状态:不标 FAILED（状态本就非 PARSING）,记录并返回
+            logger.warning("Recognition skipped for %s: %s", document_id, exc)
+            mark_span_error(span)
+            return {"error": str(exc), "document_id": document_id}
+        except RecognitionServiceError as exc:
+            # 门禁失败/提取异常:标 FAILED
+            logger.warning("Recognition failed for %s: %s", document_id, exc)
+            mark_span_error(span)
+            return _mark_failed_or_skip(
+                db, document_id=document_id, user=user, actor_source=actor_source, reason=str(exc)
+            )
+        except httpx.HTTPError as exc:
+            # 网络异常:未到重试上限时原样抛,触发 Celery autoretry_for=(httpx.HTTPError,);
+            # 最后一次仍失败则落 FAILED,避免原件永久停在识别中。
+            if self.request.retries < self.max_retries:
+                raise
+            db.rollback()
+            reason = f"识别服务网络异常，已重试 {self.max_retries} 次：{exc.__class__.__name__}"
+            mark_span_error(span)
+            return _mark_failed_or_skip(
+                db, document_id=document_id, user=user, actor_source=actor_source, reason=reason
+            )
+        except Exception:
+            # 兜底:未预期的异常标 FAILED,原始细节只记详细日志便于排查（S-07）
+            db.rollback()
+            logger.exception("Unexpected error recognizing document %s", document_id)
+            mark_span_error(span)
+            return _mark_failed_or_skip(
+                db,
+                document_id=document_id,
+                user=user,
+                actor_source=actor_source,
+                reason=RECOGNITION_FAILED_REASON,
+            )
+        finally:
+            db.close()
 
 
 @celery_app.task(name="app.tasks.documents.fail_stale_parsing_documents")
 def fail_stale_parsing_documents_task() -> dict[str, int]:
-    db = SessionLocal()
-    try:
-        failed = fail_stale_parsing_documents(
-            db,
-            timeout_minutes=get_settings().recognition_parsing_timeout_minutes,
-        )
-        db.commit()
-        return {"failed": failed}
-    except Exception:
-        db.rollback()
-        raise
-    finally:
-        db.close()
+    with business_span(
+        "task.document_stale_scan", {"task.name": "document_stale_scan"}
+    ):
+        db = SessionLocal()
+        try:
+            failed = fail_stale_parsing_documents(
+                db,
+                timeout_minutes=get_settings().recognition_parsing_timeout_minutes,
+            )
+            db.commit()
+            return {"failed": failed}
+        except Exception:
+            db.rollback()
+            raise
+        finally:
+            db.close()

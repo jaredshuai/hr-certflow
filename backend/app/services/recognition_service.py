@@ -27,6 +27,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings, get_settings
+from app.core.telemetry import business_span
 from app.domain.enums import DocumentStatus, ReviewStatus
 from app.models import AiExtractionResult, CertificateDocument, ReviewTask
 from app.services.audit import record_audit
@@ -240,6 +241,30 @@ def run_recognition(
     settings: Settings | None = None,
 ) -> RecognitionResult:
     """执行完整识别管线。
+
+    7 步:取文档→校验→设 PARSING→Dify 抽取→snapshot+持久化→关旧任务/建新任务→设 PENDING_REVIEW+审计+commit。
+    """
+    with business_span(
+        "recognition.run", {"workflow.name": "certificate-extraction"}
+    ):
+        return _run_recognition_impl(
+            db,
+            document_id=document_id,
+            user=user,
+            context=context,
+            settings=settings,
+        )
+
+
+def _run_recognition_impl(
+    db: Session,
+    *,
+    document_id: UUID,
+    user: str,
+    context: RecognitionContext,
+    settings: Settings | None = None,
+) -> RecognitionResult:
+    """执行完整识别管线（实现）。
 
     7 步:取文档→校验→设 PARSING→Dify 抽取→snapshot+持久化→关旧任务/建新任务→设 PENDING_REVIEW+审计+commit。
 
