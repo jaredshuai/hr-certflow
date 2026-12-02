@@ -231,26 +231,31 @@ RAGFlow is optional phase-three knowledge infrastructure for policy Q&A, trainin
 
 ### Observability (opt-in OpenTelemetry tracing)
 
-Tracing is strictly opt-in (`OTEL_ENABLED=false` by default). It also needs
-`OTEL_EXPORTER_OTLP_ENDPOINT`; otherwise the process stays in a no-op state and
-opens no outbound connection. One trace spans Traefik → FastAPI → Redis/Celery
-→ worker → PostgreSQL/Dify/object storage/notification through W3C
-`traceparent` propagation.
+Tracing is strictly opt-in (`OTEL_ENABLED=false` by default). It also needs an
+OTLP endpoint (`OTEL_EXPORTER_OTLP_ENDPOINT`, or the full
+`OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`); otherwise the process stays in a no-op
+state and opens no outbound connection. The application propagates W3C
+`traceparent` from FastAPI through Redis/Celery to the worker and its
+PostgreSQL/Dify/object-storage/notification calls. A gateway such as Traefik
+joins that trace only when it is separately configured to emit `traceparent`.
 
 - Service names default to `hr-certflow-api`, `hr-certflow-worker`, and
   `hr-certflow-beat`; `OTEL_SERVICE_NAME` overrides them per process.
 - Celery prefork is fork-safe: the API process only instruments the producer
   side of `CeleryInstrumentor`, while each worker child creates its provider in
   `worker_process_init` and shuts it down in `worker_process_shutdown`. Beat
-  initialises on `beat_init`. The SDK `atexit` hook is disabled and shutdown is
-  bounded.
+  initialises on `beat_init` and registers a bounded 2s flush for its own
+  `atexit` (Celery exposes no `beat_shutdown` signal). The SDK's 30s `atexit`
+  hook is disabled and every shutdown path is bounded.
 - HR employee data is strongly sensitive. The exporter drops request/response
   bodies, every header (including `Authorization`, `Cookie`, `Location`),
-  query/fragment, exception events, and SQL bind parameters; server spans keep
-  only `http.route`, outbound URL paths are segment-redacted, Redis statements
-  collapse to the command word, and Celery arguments/results are never
-  recorded. A malformed span is skipped instead of failing the whole batch, so
-  302 redirect spans still export.
+  query/fragment, exception events, and SQL bind parameters; server spans drop
+  URL/path attributes and keep only `http.route` as the route template (method
+  and status remain); outbound URL paths keep only known static segments;
+  Redis statements collapse to the command word; and Celery arguments/results
+  are never recorded. `OTEL_RESOURCE_ATTRIBUTES` is filtered to well-known
+  telemetry/identity keys. A malformed span is skipped instead of failing the
+  whole batch, so 302 redirect spans still export.
 - Logs append `trace_id=`/`span_id=` only inside a valid span, and the request
   duration Histogram carries a Prometheus exemplar only for sampled traces.
 - The Helm chart exposes `otel.enabled`, `otel.otlpEndpoint`, and per-component

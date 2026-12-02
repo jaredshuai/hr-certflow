@@ -169,7 +169,7 @@ class MetricsMiddleware:
         if method not in _READ_METHODS:
             await _respond(send, 405, b"", ((b"allow", b"GET, HEAD"),))
             return
-        openmetrics = "application/openmetrics-text" in _header(scope, "accept").lower()
+        openmetrics = _wants_openmetrics(_header(scope, "accept"))
         if method == "HEAD":
             await _respond(send, 200, b"", _metrics_headers(openmetrics))
             return
@@ -349,6 +349,27 @@ def _strip_hop(value: str) -> str:
         if port.isdigit():
             return host
     return value
+
+
+def _wants_openmetrics(accept: str) -> bool:
+    """Honor media-range quality values; ``q=0`` explicitly rejects a format."""
+
+    for item in accept.split(","):
+        media, _, params = item.partition(";")
+        if media.strip().lower() != "application/openmetrics-text":
+            continue
+        quality = 1.0
+        for param in params.split(";"):
+            name, _, value = param.strip().partition("=")
+            if name.strip().lower() != "q":
+                continue
+            try:
+                quality = float(value)
+            except ValueError:
+                quality = 0.0
+        if quality > 0:
+            return True
+    return False
 
 
 def _header(scope: Scope, name: str) -> str:

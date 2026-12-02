@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import atexit
 from functools import lru_cache
 
 from celery import Celery
@@ -109,7 +110,17 @@ def _shutdown_worker_telemetry(**_kwargs: object) -> None:
 
 @beat_init.connect(weak=False)
 def _init_beat_telemetry(**_kwargs: object) -> None:
-    configure_celery_beat_telemetry()
+    global _BEAT_SHUTDOWN_REGISTERED
+    if configure_celery_beat_telemetry() is not None and not _BEAT_SHUTDOWN_REGISTERED:
+        # Celery has no beat_shutdown signal. This is our own bounded flush
+        # (not the SDK's 30s atexit hook), so a dead collector costs at most 2s.
+        atexit.register(_shutdown_beat_telemetry)
+        _BEAT_SHUTDOWN_REGISTERED = True
 
 
+def _shutdown_beat_telemetry() -> None:
+    shutdown_telemetry(timeout_seconds=2.0)
+
+
+_BEAT_SHUTDOWN_REGISTERED = False
 celery_app = get_celery_app()

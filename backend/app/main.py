@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import contextvars
 import json
+from collections.abc import Callable
 from contextlib import asynccontextmanager
 from dataclasses import replace
-from typing import Any, cast
+from typing import Any
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -21,13 +22,18 @@ from app.api.router import api_router
 from app.api.routes import internal
 from app.core.config import get_settings, validate_auth_settings
 from app.core.metrics import install_metrics
-from app.core.telemetry import configure_telemetry, shutdown_telemetry
+from app.core.telemetry import configure_telemetry, shutdown_telemetry_for_app
 from app.db.base import Base
 from app.db.session import get_engine
 
 # 仅这些路径精确绕过认证:Kubernetes 探针没有操作人,
 # 若走认证会 401 导致 Pod 不 Ready。绝不允许通配 /api/v1/* 豁免。
 AUTH_BYPASS_PATHS: frozenset[str] = frozenset({"/_internal/healthz"})
+
+def _run_with_context(func: Callable[[], Any]) -> Any:
+    """Run ``func`` with an explicit copy of the active contextvars."""
+
+    return contextvars.copy_context().run(func)
 
 
 async def _send_json(send: Send, status: int, payload: dict[str, Any], request_id: str) -> None:
@@ -70,11 +76,8 @@ class RequestContextMiddleware:
                     # Copy the active span context into the worker thread so a
                     # principal lookup keeps its trace even on thread pools
                     # that do not propagate contextvars themselves.
-                    principal = cast(
-                        Any,
-                        await run_in_threadpool(
-                            contextvars.copy_context().run, current_principal
-                        ),
+                    principal: Any = await run_in_threadpool(
+                        _run_with_context, current_principal
                     )
                 except AccessError as exc:
                     detail = dict(exc.detail) if isinstance(exc.detail, dict) else {"code": exc.code}
@@ -150,7 +153,8 @@ def create_app(
             yield
         finally:
             # One bounded shutdown per process; the SDK's atexit hook is off.
-            shutdown_telemetry()
+            # Only the app that configured tracing may tear it down.
+            shutdown_telemetry_for_app(app)
 
     app = FastAPI(title=settings.app_name, lifespan=lifespan)
     app.add_middleware(RequestContextMiddleware)

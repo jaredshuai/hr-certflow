@@ -47,8 +47,10 @@ from app.core.telemetry import (
     is_telemetry_active,
     reset_telemetry_for_tests,
     shutdown_telemetry,
+    shutdown_telemetry_for_app,
 )
 from app.main import create_app
+from app.services.notifications import NotificationMessage, NotificationRouter
 
 _TRACE_ID = "4bf92f3577b34da6a3ce929d0e0e4736"
 _PARENT_SPAN_ID = "00f067aa0ba902b7"
@@ -322,7 +324,7 @@ def test_outbound_urls_and_non_exception_events_are_redacted(
     assert provider is not None
 
     english_url = (
-        "https://storage.example.invalid/bucket/bidder-a.pdf"
+        "https://user:password@storage.example.invalid/bucket/bidder-a.pdf"
         "?X-Amz-Signature=SECRETSIG&token=SECRETTOKEN"
     )
     chinese_url = (
@@ -334,7 +336,7 @@ def test_outbound_urls_and_non_exception_events_are_redacted(
     with tracer.start_as_current_span("HTTP GET", kind=SpanKind.CLIENT) as span:
         span.set_attribute("http.url", english_url)
         span.set_attribute("url.full", english_url)
-        span.set_attribute("url.path", "/bucket/bidder-a.pdf")
+        span.set_attribute("url.path", "/employees/zhangsan")
         span.set_attribute("http.target", "/bucket/bidder-a.pdf?token=SECRETTOKEN")
         span.set_attribute("http.request.header.authorization", "Bearer SECRETTOKEN")
         span.add_event(
@@ -357,6 +359,8 @@ def test_outbound_urls_and_non_exception_events_are_redacted(
         "SECRETTOKEN",
         "X-Amz-Signature",
         "fragment",
+        "password",
+        "zhangsan",
     ):
         assert forbidden not in joined
 
@@ -366,8 +370,10 @@ def test_outbound_urls_and_non_exception_events_are_redacted(
         attributes = dict(client_span.attributes or {})
         rendered_url = str(attributes.get("http.url") or attributes.get("url.full") or "")
         assert "[redacted]" in rendered_url
-        assert "bucket" in rendered_url
-        assert str(attributes.get("url.path", "")) == "/bucket/[redacted]"
+        assert "storage.example.invalid" in rendered_url
+        assert "user" not in rendered_url
+        assert "password" not in rendered_url
+        assert str(attributes.get("url.path", "")) == "/employees/[redacted]"
         assert str(attributes.get("http.target", "")) == "/bucket/[redacted]"
 
     events = [event for span in spans for event in span.events]
@@ -461,6 +467,87 @@ def test_redis_statements_are_reduced_to_the_command(
     joined = "\n".join(_span_values(redis_spans[0]))
     assert _EMPLOYEE not in joined
     assert _SENSITIVE not in joined
+
+
+def test_notification_span_marks_failed_channels_but_not_skips(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _enable(monkeypatch)
+    exporter = InMemorySpanExporter()
+    provider = configure_telemetry(None, span_exporter=exporter)
+    assert provider is not None
+
+    settings = Settings(  # ty: ignore[unknown-argument]
+        _env_file=None,
+        wecom_webhook_url="https://notify.example.invalid/bot/v2/hook/SECRETTOKEN",
+    )
+    router = NotificationRouter(settings)
+    message = NotificationMessage(title="title", content="body", recipients=[])
+
+    def _boom(*_args: object, **_kwargs: object) -> dict:
+        raise RuntimeError("webhook boom")
+
+    monkeypatch.setattr(router, "_send_webhook", _boom)
+    results = router.send_to_hr(message, ["wecom"])
+    assert results[0]["status"] == "failed"
+
+    failed_spans = [
+        span for span in exporter.get_finished_spans() if span.name == "notification.send"
+    ]
+    assert len(failed_spans) == 1
+    assert dict(failed_spans[0].attributes or {})["outcome"] == "error"
+
+    exporter.clear()
+    skipped_results = router.send_to_hr(message, ["email"])
+    assert skipped_results[0]["status"] == "skipped"
+    skipped_spans = [
+        span for span in exporter.get_finished_spans() if span.name == "notification.send"
+    ]
+    assert len(skipped_spans) == 1
+    assert dict(skipped_spans[0].attributes or {})["outcome"] == "ok"
+
+
+def test_storage_span_keeps_only_operation_and_allowlisted_extension(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _enable(monkeypatch)
+    exporter = InMemorySpanExporter()
+    provider = configure_telemetry(None, span_exporter=exporter)
+    assert provider is not None
+
+    from app.services.storage import ObjectStorage
+
+    class _FakeClient:
+        def generate_presigned_url(self, operation: str, **_kwargs: object) -> str:
+            return (
+                f"https://storage.example.invalid/{operation}/secret-key.pdf"
+                "?X-Amz-Signature=SECRETSIG"
+            )
+
+    settings = Settings(  # ty: ignore[unknown-argument]
+        _env_file=None,
+        s3_bucket="bucket",
+        s3_endpoint_url="https://storage.example.invalid",
+    )
+    storage = ObjectStorage(settings)
+    monkeypatch.setattr(storage, "_client", lambda: _FakeClient())
+    intent = storage.create_upload_intent(
+        original_filename=f"{_EMPLOYEE}.pdf",
+        content_type="application/pdf",
+    )
+    assert "SECRETSIG" in intent.upload_url
+
+    spans = [
+        span for span in exporter.get_finished_spans() if span.name == "storage.operation"
+    ]
+    assert len(spans) == 1
+    attributes = dict(spans[0].attributes or {})
+    assert attributes["operation.type"] == "upload_intent"
+    assert attributes["document.extension"] == ".pdf"
+    joined = "\n".join(_span_values(spans[0]))
+    assert _EMPLOYEE not in joined
+    assert "secret-key" not in joined
+    assert "SECRETSIG" not in joined
 
 
 def test_sanitizing_exporter_fails_open_for_a_single_bad_span(
@@ -703,9 +790,16 @@ def test_metrics_accept_text_and_openmetrics_with_sampled_trace_exemplar(
                 METRICS_PATH,
                 headers={"Accept": "application/openmetrics-text; version=1.0.0"},
             )
+            rejected = client.get(
+                METRICS_PATH,
+                headers={"Accept": "application/openmetrics-text;q=0"},
+            )
     finally:
         engine.dispose()
 
+    assert rejected.status_code == 200
+    assert rejected.headers["content-type"].startswith("text/plain")
+    assert "version=0.0.4" in rejected.headers["content-type"]
     assert plain.status_code == 200
     assert plain.headers["content-type"].startswith("text/plain")
     assert "version=0.0.4" in plain.headers["content-type"]
@@ -753,7 +847,9 @@ def test_resource_attributes_and_deployment_environment(
         monkeypatch,
         OTEL_SERVICE_NAME="hr-certflow-test-api",
         OTEL_DEPLOYMENT_ENVIRONMENT="pilot",
-        OTEL_RESOURCE_ATTRIBUTES="team=hr-certflow",
+        OTEL_RESOURCE_ATTRIBUTES=(
+            f"team=hr-certflow,employee.name={_EMPLOYEE},api_key={_SENSITIVE}"
+        ),
     )
     exporter = InMemorySpanExporter()
     engine = _sqlite_engine()
@@ -773,6 +869,10 @@ def test_resource_attributes_and_deployment_environment(
         assert attributes["service.name"] == "hr-certflow-test-api"
         assert attributes["deployment.environment.name"] == "pilot"
         assert attributes["team"] == "hr-certflow"
+        assert "employee.name" not in attributes
+        assert "api_key" not in attributes
+        assert _EMPLOYEE not in str(attributes)
+        assert _SENSITIVE not in str(attributes)
 
 
 def test_configure_is_idempotent_for_one_app(
@@ -787,6 +887,22 @@ def test_configure_is_idempotent_for_one_app(
     assert provider is not None
     assert again is provider
     assert getattr(app, "_is_instrumented_by_opentelemetry", False) is True
+
+
+def test_lifespan_shutdown_only_applies_to_the_owning_app(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    exporter = InMemorySpanExporter()
+    _enable(monkeypatch)
+    owner = FastAPI()
+    other = FastAPI()
+    assert configure_telemetry(owner, span_exporter=exporter) is not None
+
+    shutdown_telemetry_for_app(other)
+    assert is_telemetry_active() is True
+
+    shutdown_telemetry_for_app(owner)
+    assert is_telemetry_active() is False
 
 
 def test_telemetry_settings_read_environment_names(

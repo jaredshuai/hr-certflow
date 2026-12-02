@@ -26,7 +26,6 @@ from __future__ import annotations
 
 import logging
 import os
-import re
 import threading
 import weakref
 from collections.abc import Iterator, Mapping
@@ -94,28 +93,64 @@ _SERVER_PATH_KEYS = frozenset(
 )
 _CLIENT_URL_KEYS = frozenset({"http.target", "http.url", "url.full", "url.path"})
 _REDIS_STATEMENT_KEYS = ("db.statement", "db.query.text")
-_SAFE_PATH_SEGMENT = re.compile(r"^[A-Za-z][A-Za-z0-9._-]{0,47}$")
-_HEX_SEGMENT = re.compile(r"^[0-9a-f]{16,}$")
-_FILE_EXTENSIONS = (
-    ".pdf",
-    ".doc",
-    ".docx",
-    ".xls",
-    ".xlsx",
-    ".ppt",
-    ".pptx",
-    ".zip",
-    ".json",
-    ".png",
-    ".jpg",
-    ".jpeg",
-    ".tif",
-    ".tiff",
-    ".bmp",
-    ".txt",
-    ".md",
-    ".csv",
-    ".html",
+
+# Only explicitly known static route words survive an outbound URL path.
+# Anything else (employee names, employee codes, UUIDs, object keys, presigned
+# path tokens) is replaced with ``[redacted]``.
+_SAFE_PATH_SEGMENTS = frozenset(
+    {
+        "api",
+        "assets",
+        "audit",
+        "auth",
+        "bot",
+        "bucket",
+        "callbacks",
+        "certificates",
+        "dashboard",
+        "documents",
+        "employees",
+        "files",
+        "health",
+        "healthz",
+        "hook",
+        "internal",
+        "login",
+        "me",
+        "metrics",
+        "objects",
+        "oidc",
+        "ready",
+        "readyz",
+        "reminders",
+        "reports",
+        "reviews",
+        "run",
+        "static",
+        "storage",
+        "v1",
+        "v2",
+        "webhooks",
+        "workflows",
+    }
+)
+
+# Resource attributes come from operator-controlled environment variables, but
+# a typo can still copy business data into every span. Keep only well-known
+# telemetry/identity keys and drop everything else.
+_RESOURCE_KEY_PREFIXES = (
+    "cloud.",
+    "container.",
+    "deployment.",
+    "host.",
+    "k8s.",
+    "os.",
+    "process.",
+    "service.",
+    "telemetry.",
+)
+_RESOURCE_KEY_ALLOWLIST = frozenset(
+    {"component", "environment", "project", "runtime", "team", "version"}
 )
 
 
@@ -244,6 +279,21 @@ def configure_celery_beat_telemetry() -> Any | None:
 def shutdown_telemetry(timeout_seconds: float = 5.0) -> None:
     """Flush and stop the provider with a bounded wait, then reset state."""
 
+    _teardown(timeout_seconds)
+
+
+def shutdown_telemetry_for_app(
+    application: Any, timeout_seconds: float = 5.0
+) -> None:
+    """Shut down only when ``application`` owns the process-wide provider.
+
+    A second app's lifespan must not tear tracing down for the app that
+    configured it.
+    """
+
+    with _LOCK:
+        if application is None or _STATE.application is not application:
+            return
     _teardown(timeout_seconds)
 
 
@@ -495,7 +545,7 @@ def _build_provider(
     if config.deployment_environment:
         resource_attributes["deployment.environment.name"] = config.deployment_environment
     provider = TracerProvider(
-        resource=Resource.create(resource_attributes),
+        resource=_sanitize_resource(Resource.create(resource_attributes)),
         sampler=_build_sampler(config),
         # FastAPI lifespan and Celery's worker_process_shutdown own the single
         # bounded shutdown. The SDK's atexit hook would block process exit on a
@@ -513,6 +563,26 @@ def _build_provider(
     _instrument_sqlalchemy(provider, engine)
     _instrument_celery(provider)
     return provider, provider.get_tracer(TRACER_NAME)
+
+
+def _sanitize_resource(resource: Any) -> Any:
+    """Keep only well-known, non-business resource attributes."""
+
+    from opentelemetry.sdk.resources import Resource
+
+    attributes = {
+        key: value
+        for key, value in dict(resource.attributes).items()
+        if _is_safe_resource_key(key)
+    }
+    return Resource(attributes, schema_url=resource.schema_url)
+
+
+def _is_safe_resource_key(key: str) -> bool:
+    lower = key.lower()
+    if lower in _RESOURCE_KEY_ALLOWLIST:
+        return True
+    return lower.startswith(_RESOURCE_KEY_PREFIXES)
 
 
 def _build_otlp_exporter(config: TelemetryConfig) -> Any | None:
@@ -853,12 +923,19 @@ def _sanitize_value(key: str, value: Any, is_server: bool) -> Any | None:
 
 
 def _sanitize_outbound_url(value: str) -> str:
-    """Strip query/fragment and redact dynamic or file-like path segments."""
+    """Strip userinfo/query/fragment and redact dynamic path segments."""
 
     parts = urlsplit(value)
-    if parts.scheme and parts.netloc:
+    try:
+        port = parts.port
+    except ValueError:
+        return "/[redacted]"
+    if parts.scheme and parts.hostname:
+        host = parts.hostname
+        host = f"[{host}]" if ":" in host else host
+        netloc = f"{host}:{port}" if port is not None else host
         path = _sanitize_path(parts.path)
-        return urlunsplit((parts.scheme, parts.netloc, path, "", ""))
+        return urlunsplit((parts.scheme, netloc, path, "", ""))
     return _sanitize_path(value)
 
 
@@ -874,12 +951,7 @@ def _sanitize_path(path: str) -> str:
 
 
 def _is_safe_path_segment(segment: str) -> bool:
-    if not _SAFE_PATH_SEGMENT.fullmatch(segment):
-        return False
-    lower = segment.lower()
-    if any(lower.endswith(extension) for extension in _FILE_EXTENSIONS):
-        return False
-    return not _HEX_SEGMENT.fullmatch(lower)
+    return segment.lower() in _SAFE_PATH_SEGMENTS
 
 
 def _is_sensitive_event(event: Any) -> bool:

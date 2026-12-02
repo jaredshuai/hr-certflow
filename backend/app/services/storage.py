@@ -31,11 +31,34 @@ class ObjectMetadata:
     etag: str | None
 
 
+_SAFE_EXTENSIONS = frozenset(
+    {
+        ".bmp",
+        ".csv",
+        ".doc",
+        ".docx",
+        ".jpeg",
+        ".jpg",
+        ".json",
+        ".pdf",
+        ".png",
+        ".ppt",
+        ".pptx",
+        ".tif",
+        ".tiff",
+        ".txt",
+        ".xls",
+        ".xlsx",
+        ".zip",
+    }
+)
+
+
 def _safe_extension(filename: str | None) -> str:
-    """Return a low-cardinality extension, never the file name or key."""
+    """Return a bounded allowlisted extension, never the file name or key."""
 
     extension = os.path.splitext(filename or "")[1].lower()
-    return extension if re.fullmatch(r"\.[a-z0-9]{1,12}", extension) else ""
+    return extension if extension in _SAFE_EXTENSIONS else ""
 
 
 class ObjectStorage:
