@@ -626,6 +626,30 @@ def test_celery_fork_hooks_exist_and_do_not_configure_the_parent(
     assert dict(beat_provider.resource.attributes)["service.name"] == DEFAULT_BEAT_SERVICE_NAME
 
 
+def test_beat_registers_one_bounded_atexit_flush(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    registrations: list[Any] = []
+    shutdown_calls: list[float] = []
+    monkeypatch.setattr(celery_module, "_BEAT_SHUTDOWN_REGISTERED", False)
+    monkeypatch.setattr(celery_module.atexit, "register", registrations.append)
+    monkeypatch.setattr(
+        celery_module, "configure_celery_beat_telemetry", lambda: object()
+    )
+    monkeypatch.setattr(
+        celery_module,
+        "shutdown_telemetry",
+        lambda timeout_seconds=5.0: shutdown_calls.append(timeout_seconds),
+    )
+
+    celery_module._init_beat_telemetry()
+    celery_module._init_beat_telemetry()
+    assert len(registrations) == 1
+
+    registrations[0]()
+    assert shutdown_calls == [2.0]
+
+
 def test_api_to_celery_traceparent_propagation_and_argument_redaction(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
