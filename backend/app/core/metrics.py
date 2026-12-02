@@ -26,11 +26,18 @@ from prometheus_client import (
     generate_latest,
 )
 from prometheus_client.metrics_core import CounterMetricFamily, GaugeMetricFamily, Metric
+from prometheus_client.openmetrics.exposition import (
+    CONTENT_TYPE_LATEST as CONTENT_TYPE_OPENMETRICS_1_0_0,
+)
+from prometheus_client.openmetrics.exposition import (
+    generate_latest as generate_openmetrics_latest,
+)
 from prometheus_client.registry import Collector
 from sqlalchemy import Engine, event
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.core.config import Settings
+from app.core.telemetry import current_sampled_trace_id_hex
 
 METRICS_PATH = "/_internal/metrics"
 UNMATCHED_ROUTE = "UNMATCHED"
@@ -142,7 +149,16 @@ class MetricsMiddleware:
             method = _method_label(str(scope.get("method", "")))
             route = _route_label(scope)
             self.requests.labels(method, route, _status_class(status)).inc()
-            self.duration.labels(method, route).observe(time.perf_counter() - started)
+            elapsed = time.perf_counter() - started
+            trace_id = current_sampled_trace_id_hex()
+            if trace_id:
+                # Only an exported (sampled) span may back an exemplar;
+                # otherwise Tempo cannot resolve the trace id.
+                self.duration.labels(method, route).observe(
+                    elapsed, exemplar={"trace_id": trace_id}
+                )
+            else:
+                self.duration.labels(method, route).observe(elapsed)
 
     async def _serve(self, scope: Scope, send: Send) -> None:
         client = _client_address(scope, self.trusted)
@@ -153,15 +169,20 @@ class MetricsMiddleware:
         if method not in _READ_METHODS:
             await _respond(send, 405, b"", ((b"allow", b"GET, HEAD"),))
             return
+        openmetrics = "application/openmetrics-text" in _header(scope, "accept").lower()
         if method == "HEAD":
-            await _respond(send, 200, b"", _metrics_headers())
+            await _respond(send, 200, b"", _metrics_headers(openmetrics))
             return
         try:
-            payload = generate_latest(self.registry)
+            payload = (
+                generate_openmetrics_latest(self.registry)
+                if openmetrics
+                else generate_latest(self.registry)
+            )
         except Exception:
             await _respond(send, 500, b"")
             return
-        await _respond(send, 200, payload, _metrics_headers())
+        await _respond(send, 200, payload, _metrics_headers(openmetrics))
 
 
 class _DbPoolCollector(Collector):
@@ -376,9 +397,12 @@ def _status_class(status: int) -> str:
     return "other"
 
 
-def _metrics_headers() -> tuple[tuple[bytes, bytes], ...]:
+def _metrics_headers(openmetrics: bool = False) -> tuple[tuple[bytes, bytes], ...]:
+    content_type = (
+        CONTENT_TYPE_OPENMETRICS_1_0_0 if openmetrics else CONTENT_TYPE_PLAIN_0_0_4
+    )
     return (
-        (b"content-type", CONTENT_TYPE_PLAIN_0_0_4.encode("latin-1")),
+        (b"content-type", content_type.encode("latin-1")),
         (b"cache-control", b"no-store"),
     )
 

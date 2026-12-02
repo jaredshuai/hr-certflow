@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import mimetypes
+import os
 import re
 import uuid
 from dataclasses import dataclass
@@ -12,6 +13,7 @@ import boto3
 from botocore.client import Config
 
 from app.core.config import Settings
+from app.core.telemetry import business_span
 
 
 @dataclass(frozen=True)
@@ -27,6 +29,13 @@ class ObjectMetadata:
     content_length: int
     content_type: str | None
     etag: str | None
+
+
+def _safe_extension(filename: str | None) -> str:
+    """Return a low-cardinality extension, never the file name or key."""
+
+    extension = os.path.splitext(filename or "")[1].lower()
+    return extension if re.fullmatch(r"\.[a-z0-9]{1,12}", extension) else ""
 
 
 class ObjectStorage:
@@ -70,23 +79,32 @@ class ObjectStorage:
         detected_content_type = content_type or mimetypes.guess_type(original_filename)[0] or "application/octet-stream"
         bucket = self._bucket()
         client = self._client()
-        upload_url = client.generate_presigned_url(
-            "put_object",
-            Params={
-                "Bucket": bucket,
-                "Key": key,
-                "ContentType": detected_content_type,
+        # Only the operation kind and a sanitized extension reach the span:
+        # the object key, file name, and presigned URL can all carry PII.
+        with business_span(
+            "storage.operation",
+            {
+                "operation.type": "upload_intent",
+                "document.extension": _safe_extension(original_filename),
             },
-            ExpiresIn=expires_in,
-        )
-        read_url = client.generate_presigned_url(
-            "get_object",
-            Params={
-                "Bucket": bucket,
-                "Key": key,
-            },
-            ExpiresIn=expires_in,
-        )
+        ):
+            upload_url = client.generate_presigned_url(
+                "put_object",
+                Params={
+                    "Bucket": bucket,
+                    "Key": key,
+                    "ContentType": detected_content_type,
+                },
+                ExpiresIn=expires_in,
+            )
+            read_url = client.generate_presigned_url(
+                "get_object",
+                Params={
+                    "Bucket": bucket,
+                    "Key": key,
+                },
+                ExpiresIn=expires_in,
+            )
         return UploadIntent(
             bucket=bucket,
             key=key,
@@ -96,18 +114,26 @@ class ObjectStorage:
 
     def create_read_url(self, *, bucket: str, key: str, expires_in: int = 900) -> str:
         client = self._client()
-        return client.generate_presigned_url(
-            "get_object",
-            Params={
-                "Bucket": bucket,
-                "Key": key,
+        with business_span(
+            "storage.operation",
+            {
+                "operation.type": "read_url",
+                "document.extension": _safe_extension(key),
             },
-            ExpiresIn=expires_in,
-        )
+        ):
+            return client.generate_presigned_url(
+                "get_object",
+                Params={
+                    "Bucket": bucket,
+                    "Key": key,
+                },
+                ExpiresIn=expires_in,
+            )
 
     def head_object(self, *, bucket: str, key: str) -> ObjectMetadata:
         client = self._client()
-        response = client.head_object(Bucket=bucket, Key=key)
+        with business_span("storage.operation", {"operation.type": "head_object"}):
+            response = client.head_object(Bucket=bucket, Key=key)
         return ObjectMetadata(
             content_length=int(response.get("ContentLength") or 0),
             content_type=response.get("ContentType"),
@@ -116,25 +142,27 @@ class ObjectStorage:
 
     def calculate_sha256(self, *, bucket: str, key: str) -> str:
         client = self._client()
-        response = client.get_object(Bucket=bucket, Key=key)
-        body = response["Body"]
-        digest = hashlib.sha256()
-        try:
-            for chunk in iter(lambda: body.read(1024 * 1024), b""):
-                digest.update(chunk)
-        finally:
-            body.close()
+        with business_span("storage.operation", {"operation.type": "checksum"}):
+            response = client.get_object(Bucket=bucket, Key=key)
+            body = response["Body"]
+            digest = hashlib.sha256()
+            try:
+                for chunk in iter(lambda: body.read(1024 * 1024), b""):
+                    digest.update(chunk)
+            finally:
+                body.close()
         return digest.hexdigest()
 
     def put_json_snapshot(self, *, key: str, payload: object) -> str:
         bucket = self._bucket()
         client = self._client()
-        client.put_object(
-            Bucket=bucket,
-            Key=key,
-            Body=json.dumps(payload, ensure_ascii=False, default=str).encode("utf-8"),
-            ContentType="application/json; charset=utf-8",
-        )
+        with business_span("storage.operation", {"operation.type": "snapshot_write"}):
+            client.put_object(
+                Bucket=bucket,
+                Key=key,
+                Body=json.dumps(payload, ensure_ascii=False, default=str).encode("utf-8"),
+                ContentType="application/json; charset=utf-8",
+            )
         return key
 
     def build_ai_raw_response_key(self, document_id: str, workflow_run_id: str | None) -> str:

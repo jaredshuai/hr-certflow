@@ -4,9 +4,15 @@ from functools import lru_cache
 
 from celery import Celery
 from celery.schedules import crontab
+from celery.signals import beat_init, worker_process_init, worker_process_shutdown
 from kombu import Exchange, Queue
 
 from app.core.config import get_settings
+from app.core.telemetry import (
+    configure_celery_beat_telemetry,
+    configure_celery_worker_telemetry,
+    shutdown_telemetry,
+)
 
 
 @lru_cache
@@ -81,6 +87,29 @@ def get_celery_app() -> Celery:
     }
 
     return app
+
+
+# --------------------------------------------------------------------------- #
+# Fork-safe tracing hooks
+# --------------------------------------------------------------------------- #
+# The prefork parent must never create the SDK's BatchSpanProcessor export
+# thread: a thread inherited across fork can deadlock or lose the lock. These
+# signals fire in the child after fork (worker) or in the single beat process,
+# so the provider, instrumentors, and trace-aware log filters are created
+# exactly where they run.
+@worker_process_init.connect(weak=False)
+def _init_worker_telemetry(**_kwargs: object) -> None:
+    configure_celery_worker_telemetry()
+
+
+@worker_process_shutdown.connect(weak=False)
+def _shutdown_worker_telemetry(**_kwargs: object) -> None:
+    shutdown_telemetry()
+
+
+@beat_init.connect(weak=False)
+def _init_beat_telemetry(**_kwargs: object) -> None:
+    configure_celery_beat_telemetry()
 
 
 celery_app = get_celery_app()

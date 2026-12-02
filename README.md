@@ -94,6 +94,10 @@ Smoke targets:
   unregistered to callers unless `METRICS_ENABLED=true`, and an empty
   `METRICS_ALLOWED_CIDRS` denies every source. The public Ingress does not
   route this path. The release runbook lists the cluster-side switches.
+- OpenTelemetry tracing is optional and off by default. It needs both
+  `OTEL_ENABLED=true` and `OTEL_EXPORTER_OTLP_ENDPOINT`; the Helm chart exposes
+  the same switches under `otel.enabled` / `otel.otlpEndpoint` and emits no
+  `OTEL_*` variables from public defaults.
 
 The chart assumes infra has already provisioned:
 

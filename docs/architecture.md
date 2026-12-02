@@ -229,6 +229,34 @@ Paperless-ngx is optional phase-two archive infrastructure. If added, the busine
 
 RAGFlow is optional phase-three knowledge infrastructure for policy Q&A, training material Q&A, legal/regulatory search, certification standards, and complex document retrieval. It is not part of fixed-field certificate extraction.
 
+### Observability (opt-in OpenTelemetry tracing)
+
+Tracing is strictly opt-in (`OTEL_ENABLED=false` by default). It also needs
+`OTEL_EXPORTER_OTLP_ENDPOINT`; otherwise the process stays in a no-op state and
+opens no outbound connection. One trace spans Traefik → FastAPI → Redis/Celery
+→ worker → PostgreSQL/Dify/object storage/notification through W3C
+`traceparent` propagation.
+
+- Service names default to `hr-certflow-api`, `hr-certflow-worker`, and
+  `hr-certflow-beat`; `OTEL_SERVICE_NAME` overrides them per process.
+- Celery prefork is fork-safe: the API process only instruments the producer
+  side of `CeleryInstrumentor`, while each worker child creates its provider in
+  `worker_process_init` and shuts it down in `worker_process_shutdown`. Beat
+  initialises on `beat_init`. The SDK `atexit` hook is disabled and shutdown is
+  bounded.
+- HR employee data is strongly sensitive. The exporter drops request/response
+  bodies, every header (including `Authorization`, `Cookie`, `Location`),
+  query/fragment, exception events, and SQL bind parameters; server spans keep
+  only `http.route`, outbound URL paths are segment-redacted, Redis statements
+  collapse to the command word, and Celery arguments/results are never
+  recorded. A malformed span is skipped instead of failing the whole batch, so
+  302 redirect spans still export.
+- Logs append `trace_id=`/`span_id=` only inside a valid span, and the request
+  duration Histogram carries a Prometheus exemplar only for sampled traces.
+- The Helm chart exposes `otel.enabled`, `otel.otlpEndpoint`, and per-component
+  service names. Public defaults emit no `OTEL_*` variables; deployment-side
+  private overlays provide the collector address.
+
 ## Core Flows
 
 ### Certificate Upload And Recognition
