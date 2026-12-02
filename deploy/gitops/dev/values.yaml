@@ -28,10 +28,10 @@ config:
 images:
   api:
     repository: ghcr.io/jaredshuai/hr-certflow-api
-    tag: d8c81cafd97c
+    tag: 9ad974de621f
   web:
     repository: ghcr.io/jaredshuai/hr-certflow-web
-    tag: d8c81cafd97c
+    tag: 9ad974de621f
 ingress:
   pathPrefix: /hr-certflow-dev
   authPath: true
