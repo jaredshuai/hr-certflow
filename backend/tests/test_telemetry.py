@@ -603,9 +603,18 @@ def test_celery_fork_hooks_exist_and_do_not_configure_the_parent(
         receiver for _key, receiver in celery_signals.worker_process_shutdown.receivers
     ]
     beat_receivers = [receiver for _key, receiver in celery_signals.beat_init.receivers]
+    logger_receivers = [
+        receiver for _key, receiver in celery_signals.after_setup_logger.receivers
+    ]
+    task_logger_receivers = [
+        receiver
+        for _key, receiver in celery_signals.after_setup_task_logger.receivers
+    ]
     assert celery_module._init_worker_telemetry in init_receivers
     assert celery_module._shutdown_worker_telemetry in shutdown_receivers
     assert celery_module._init_beat_telemetry in beat_receivers
+    assert celery_module._refresh_logger_telemetry in logger_receivers
+    assert celery_module._refresh_task_logger_telemetry in task_logger_receivers
 
     _enable(monkeypatch, OTEL_EXPORTER_OTLP_ENDPOINT="http://collector.invalid:4318")
     exporter = InMemorySpanExporter()
@@ -785,6 +794,56 @@ def test_logs_carry_trace_id_only_inside_a_valid_span(
     assert "trace_id=" not in outside
     assert "00000000000000000000000000000000" not in outside
     logger.handlers = []
+
+
+def test_celery_task_logger_gets_trace_id_without_duplicate_mounts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _enable(monkeypatch)
+    exporter = InMemorySpanExporter()
+    provider = configure_telemetry(None, span_exporter=exporter)
+    assert provider is not None
+
+    from celery.utils.log import get_task_logger
+
+    task_logger = get_task_logger("app.tasks.documents")
+    celery_task_logger = logging.getLogger("celery.task")
+    stream = StringIO()
+    handler = logging.StreamHandler(stream)
+    handler.setFormatter(logging.Formatter("%(message)s"))
+
+    original_handlers = list(celery_task_logger.handlers)
+    original_filters = list(celery_task_logger.filters)
+    original_propagate = celery_task_logger.propagate
+    original_task_level = task_logger.level
+    original_celery_level = celery_task_logger.level
+    celery_task_logger.handlers = [handler]
+    celery_task_logger.propagate = False
+    celery_task_logger.setLevel(logging.INFO)
+    task_logger.setLevel(logging.INFO)
+    try:
+        # Celery emits this signal after it installs/rebuilds the task handler.
+        celery_module._refresh_task_logger_telemetry()
+        celery_module._refresh_task_logger_telemetry()
+        tracer = provider.get_tracer("test.telemetry")
+        with tracer.start_as_current_span("celery.task"):
+            task_logger.info("inside")
+        task_logger.info("outside")
+    finally:
+        celery_task_logger.handlers = original_handlers
+        celery_task_logger.filters = original_filters
+        celery_task_logger.propagate = original_propagate
+        celery_task_logger.setLevel(original_celery_level)
+        task_logger.setLevel(original_task_level)
+
+    lines = stream.getvalue().splitlines()
+    inside = next(line for line in lines if line.startswith("inside"))
+    outside = next(line for line in lines if line.startswith("outside"))
+    assert re.search(r"trace_id=[0-9a-f]{32}\b", inside)
+    assert "span_id=" in inside
+    assert inside.count("trace_id=") == 1
+    assert "trace_id=" not in outside
+    assert "00000000000000000000000000000000" not in outside
 
 
 def test_metrics_accept_text_and_openmetrics_with_sampled_trace_exemplar(

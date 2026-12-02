@@ -5,13 +5,20 @@ from functools import lru_cache
 
 from celery import Celery
 from celery.schedules import crontab
-from celery.signals import beat_init, worker_process_init, worker_process_shutdown
+from celery.signals import (
+    after_setup_logger,
+    after_setup_task_logger,
+    beat_init,
+    worker_process_init,
+    worker_process_shutdown,
+)
 from kombu import Exchange, Queue
 
 from app.core.config import get_settings
 from app.core.telemetry import (
     configure_celery_beat_telemetry,
     configure_celery_worker_telemetry,
+    install_trace_logging,
     shutdown_telemetry,
 )
 
@@ -106,6 +113,19 @@ def _init_worker_telemetry(**_kwargs: object) -> None:
 @worker_process_shutdown.connect(weak=False)
 def _shutdown_worker_telemetry(**_kwargs: object) -> None:
     shutdown_telemetry()
+
+
+# Celery installs or rebuilds the ``celery.task`` handler after the worker
+# starts and sets that logger to propagate=False. Re-run the idempotent
+# wrapper whenever those loggers are configured so task logs keep trace_id=.
+@after_setup_logger.connect(weak=False)
+def _refresh_logger_telemetry(**_kwargs: object) -> None:
+    install_trace_logging()
+
+
+@after_setup_task_logger.connect(weak=False)
+def _refresh_task_logger_telemetry(**_kwargs: object) -> None:
+    install_trace_logging()
 
 
 @beat_init.connect(weak=False)

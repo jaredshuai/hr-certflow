@@ -27,7 +27,6 @@ from __future__ import annotations
 import logging
 import os
 import threading
-import weakref
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -185,7 +184,6 @@ class _TelemetryState:
 
 _STATE = _TelemetryState()
 _LOCK = threading.RLock()
-_CONFIGURED_HANDLERS: weakref.WeakSet[logging.Handler] = weakref.WeakSet()
 
 
 def load_telemetry_config(
@@ -464,7 +462,13 @@ def install_trace_logging() -> None:
         "uvicorn.access",
         "uvicorn.error",
         "celery",
+        "celery.app",
+        "celery.app.trace",
+        # Celery sets ``celery.task`` to propagate=False and gives it its own
+        # handler, so both the logger and that handler need the filter.
+        "celery.task",
         "celery.worker",
+        "celery.worker.strategy",
         "celery.beat",
     ):
         logger = logging.getLogger(name)
@@ -481,12 +485,12 @@ def _attach_filter(logger: logging.Logger | logging.Handler) -> None:
 
 
 def _wrap_handler(handler: logging.Handler) -> None:
-    if handler in _CONFIGURED_HANDLERS:
-        return
+    # Celery may rebuild a task handler's formatter during worker setup. Keep
+    # re-checking instead of trusting an "already configured" marker, so a
+    # reset formatter is wrapped again and filters never duplicate.
     _attach_filter(handler)
     if not isinstance(handler.formatter, TraceContextFormatter):
         handler.setFormatter(TraceContextFormatter(handler.formatter))
-    _CONFIGURED_HANDLERS.add(handler)
 
 
 def _normalize_traces_endpoint(traces_endpoint: str, base_endpoint: str) -> str:
