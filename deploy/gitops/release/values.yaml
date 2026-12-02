@@ -29,7 +29,8 @@ config:
 images:
   api:
     repository: ghcr.io/jaredshuai/hr-certflow-api
-    tag: d8c81cafd97c
+    # Item #141: API/worker/beat image only. Web stays d8c81caf and is not rolled.
+    tag: 9ad974de621f
   web:
     repository: ghcr.io/jaredshuai/hr-certflow-web
     tag: d8c81cafd97c
