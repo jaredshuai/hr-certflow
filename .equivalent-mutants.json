@@ -46,7 +46,7 @@
       "file": "backend/app/services/notifications.py",
       "line": 100,
       "mutationType": "StringLiteral",
-      "reason": "现象：投递失败告警的日志模板被变异为 XX…XX 包裹形式。论证：该日志只承载运维可读文本，投递契约由返回值与审计字段承载——results.append({\"channel\": ..., \"status\": \"failed\", \"error\": code}) 不含日志文本；凭据安全契约由 test_notification_redaction.py 对 caplog 的断言约束（断言含固定原因码、不含 URL 凭据），包裹模板不改变原因码与参数，断言仍然成立；全仓无任何位置解析这句模板（rg 复核：仅 notifications.py 定义处）。失效条件：日志文案成为对外契约（被日志采集/告警规则按文本匹配）或有用例直接断言该模板全文时须重审。",
+      "reason": "现象：投递失败告警的日志模板被变异为 XX…XX 包裹形式。论证：该日志只承载运维可读文本，投递契约由返回值与审计字段承载——results.append({\"channel\": ..., \"status\": \"failed\", \"error\": code}) 不含日志文本；凭据安全契约由 test_notification_router.py 的 caplog 断言约束（断言含固定原因码、不含脱敏前的 URL 凭据），包裹模板不改变原因码与参数，断言仍然成立；全仓无任何位置解析这句模板（rg 复核：仅 notifications.py 定义处）。失效条件：日志文案成为对外契约（被日志采集/告警规则按文本匹配）或有用例直接断言该模板全文时须重审。",
       "exemptedBy": "Codex",
       "exemptedAt": "2026-12-03T09:20:00Z",
       "reviewRequired": true
@@ -66,7 +66,7 @@
       "file": "backend/app/services/notifications.py",
       "line": 115,
       "mutationType": "StringLiteral",
-      "reason": "现象：Webhook 投递失败告警的日志模板被变异为 XX…XX 包裹形式。论证：同 equiv-005——投递契约由返回值（status/error）与审计字段承载，日志文本不参与判定；凭据安全契约由 test_notification_redaction.py 的 caplog 断言约束（断言含固定原因码、不含脱敏前的 URL 凭据），包裹模板不改变原因码与参数；全仓无位置解析该模板（rg 复核：仅 notifications.py 定义处）。失效条件：日志文案成为对外契约或有用例直接断言该模板全文时须重审。",
+      "reason": "现象：Webhook 投递失败告警的日志模板被变异为 XX…XX 包裹形式。论证：同 equiv-005——投递契约由返回值（status/error）与审计字段承载，日志文本不参与判定；凭据安全契约由 test_notification_router.py 的 caplog 断言约束（断言含固定原因码、不含脱敏前的 URL 凭据），包裹模板不改变原因码与参数；全仓无位置解析该模板（rg 复核：仅 notifications.py 定义处）。失效条件：日志文案成为对外契约或有用例直接断言该模板全文时须重审。",
       "exemptedBy": "Codex",
       "exemptedAt": "2026-12-03T09:20:00Z",
       "reviewRequired": true
