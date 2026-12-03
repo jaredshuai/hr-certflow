@@ -495,7 +495,9 @@ def test_notification_span_marks_failed_channels_but_not_skips(
         span for span in exporter.get_finished_spans() if span.name == "notification.send"
     ]
     assert len(failed_spans) == 1
-    assert dict(failed_spans[0].attributes or {})["outcome"] == "error"
+    attributes = dict(failed_spans[0].attributes or {})
+    assert attributes["outcome"] == "error"
+    assert attributes["batch.size"] == 1
 
     exporter.clear()
     skipped_results = router.send_to_hr(message, ["email"])

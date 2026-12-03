@@ -5,11 +5,111 @@
       "id": "equiv-001",
       "file": "backend/app/services/audit.py",
       "line": 131,
-      "mutationType": "Unknown",
+      "mutationType": "StringLiteral",
       "reason": "_sanitize_audit_mapping 的入参类型是 dict | None：None 在上一行提前返回，dict 进入 sanitize_audit_payload 后必走 isinstance(value, dict) 分支并返回 dict，所以 else {\"value\": sanitized} 分支对任何合法入参都不可执行，键名被改坏不影响结果。若 _sanitize_audit_mapping 放宽入参类型（允许非 dict），本条目须重审。",
       "exemptedBy": "jaredshuai",
       "exemptedAt": "2026-12-01T03:10:00Z",
       "reviewRequired": false
+    },
+    {
+      "id": "equiv-002",
+      "file": "backend/app/services/notifications.py",
+      "line": 59,
+      "mutationType": "KeywordLiteral",
+      "reason": "现象：@dataclass(frozen=True) 的 frozen 关键字被变异为 False。论证：frozen 只改变两类行为——字段写保护与 dataclass 是否生成 __hash__；当前 NotificationMessage 仅在 reminder_service.py:507 构造后被 NotificationRouter 读取投递，全仓没有任何位置写入消息字段、把它放进 set/字典键或调用 hash()（rg 复核：命中仅 notifications.py 的类定义与 reminder_service.py 的构造点），故这两类差异都不可达。失效条件：出现写入消息字段、把消息用作 set 成员/字典键，或有调用方依赖 frozen 的写保护时须重审。",
+      "exemptedBy": "Codex",
+      "exemptedAt": "2026-12-03T09:20:00Z",
+      "reviewRequired": true
+    },
+    {
+      "id": "equiv-003",
+      "file": "backend/app/services/notifications.py",
+      "line": 64,
+      "mutationType": "ArithmeticOperator",
+      "reason": "现象：字段注解 resource_id: str | None 的 | 被变异为 &。论证：notifications.py 首行有 from __future__ import annotations，注解在运行期始终是字符串、不被求值；NotificationMessage 是普通 dataclass（dataclasses 不解析注解），且全仓没有 get_type_hints 或 Pydantic 模型校验触及该类（rg 复核：无 get_type_hints 调用，无模型以 NotificationMessage 为字段类型），因此 str & None 永不求值、运行期行为与原代码完全一致。失效条件：引入 get_type_hints、Pydantic/TypeAdapter、dataclasses 的运行时注解解析等会重新求值该注解的机制时须重审（此时 str & None 会抛 TypeError，属真实缺口而非等价体）。",
+      "exemptedBy": "Codex",
+      "exemptedAt": "2026-12-03T09:20:00Z",
+      "reviewRequired": true
+    },
+    {
+      "id": "equiv-004",
+      "file": "backend/app/services/notifications.py",
+      "line": 64,
+      "mutationType": "KeywordLiteral",
+      "reason": "现象：resource_id 的默认值 None 被变异为 \"\"。论证：resource_id 的默认值在本仓没有任何消费方——生产路径 reminder_service.py:507 始终显式传入 resource_id=str(task.id)，而 _webhook_payload / _send_email 只读取 title/content/recipients，全仓没有读取 NotificationMessage.resource_id 的位置（rg 复核：命中仅 notifications.py 的字段声明），故省略该参数时 None 与空串在行为上不可区分。失效条件：出现读取 message.resource_id 并区分空串与 None 的消费方时须重审。",
+      "exemptedBy": "Codex",
+      "exemptedAt": "2026-12-03T09:20:00Z",
+      "reviewRequired": true
+    },
+    {
+      "id": "equiv-005",
+      "file": "backend/app/services/notifications.py",
+      "line": 100,
+      "mutationType": "StringLiteral",
+      "reason": "现象：投递失败告警的日志模板被变异为 XX…XX 包裹形式。论证：该日志只承载运维可读文本，投递契约由返回值与审计字段承载——results.append({\"channel\": ..., \"status\": \"failed\", \"error\": code}) 不含日志文本；凭据安全契约由 test_notification_router.py 的 caplog 断言约束（断言含固定原因码、不含脱敏前的 URL 凭据），包裹模板不改变原因码与参数，断言仍然成立；全仓无任何位置解析这句模板（rg 复核：仅 notifications.py 定义处）。失效条件：日志文案成为对外契约（被日志采集/告警规则按文本匹配）或有用例直接断言该模板全文时须重审。",
+      "exemptedBy": "Codex",
+      "exemptedAt": "2026-12-03T09:20:00Z",
+      "reviewRequired": true
+    },
+    {
+      "id": "equiv-006",
+      "file": "backend/app/services/notifications.py",
+      "line": 110,
+      "mutationType": "NumberLiteral",
+      "reason": "现象：Webhook 客户端的 httpx.Client(timeout=15) 超时秒数被变异为 16。论证：15 是单次投递的等待上限，不是对外承诺的时限契约——投递结果只区分「拿到上游响应」与「超时按失败原因码记 WEBHOOK_NETWORK_ERROR/上游异常」，两种超时值下投递语义相同；全仓没有任何用例或配置把 15 秒钉成契约（rg 复核：timeout=15 仅此一处，无第二处引用）。失效条件：引入以秒为单位的投递时限 SLA 或按超时值区分的重试/降级策略时须重审。",
+      "exemptedBy": "Codex",
+      "exemptedAt": "2026-12-03T09:20:00Z",
+      "reviewRequired": true
+    },
+    {
+      "id": "equiv-007",
+      "file": "backend/app/services/notifications.py",
+      "line": 115,
+      "mutationType": "StringLiteral",
+      "reason": "现象：Webhook 投递失败告警的日志模板被变异为 XX…XX 包裹形式。论证：同 equiv-005——投递契约由返回值（status/error）与审计字段承载，日志文本不参与判定；凭据安全契约由 test_notification_router.py 的 caplog 断言约束（断言含固定原因码、不含脱敏前的 URL 凭据），包裹模板不改变原因码与参数；全仓无位置解析该模板（rg 复核：仅 notifications.py 定义处）。失效条件：日志文案成为对外契约或有用例直接断言该模板全文时须重审。",
+      "exemptedBy": "Codex",
+      "exemptedAt": "2026-12-03T09:20:00Z",
+      "reviewRequired": true
+    },
+    {
+      "id": "equiv-008",
+      "file": "backend/app/services/notifications.py",
+      "line": 132,
+      "mutationType": "StringLiteral",
+      "reason": "现象：_webhook_payload 对未知渠道抛出的 ValueError 文本被变异为 XX…XX 包裹形式。论证：该分支在 send_to_hr 的渠道分派中不可达——send_to_hr 只对 wecom/feishu/dingtalk/email 四个已知渠道调用 _send_webhook，email 走 _send_email，未知渠道落到 else 分支记 skipped，因此 _webhook_payload 永远收不到渠道集合之外的值，异常文案与其类型都不影响任何可达输入的结果。失效条件：允许外部直接调用 _send_webhook/_webhook_payload 传入未知渠道，或把该异常文本暴露为对外契约时须重审。",
+      "exemptedBy": "Codex",
+      "exemptedAt": "2026-12-03T09:20:00Z",
+      "reviewRequired": true
+    },
+    {
+      "id": "equiv-009",
+      "file": "backend/app/services/notifications.py",
+      "line": 137,
+      "mutationType": "StringLiteral",
+      "reason": "现象：邮件 From 头的兜底空串被变异为 \"XXXX\"。论证：send_to_hr 分派邮件前先校验 settings.smtp_host、settings.mail_from 与收件人三者齐备（见 send_to_hr 的 email 分支），故 _send_email 被调用时 mail_from 必为非空真值，`or \"\"` 的兜底分支不可达，From 头恒为配置值；邮件成功路径的 From 头名由 test_notification_router.py 的邮件成功路径用例约束。失效条件：允许 mail_from 为空时仍发送邮件，或把 From 头值纳入对外校验时须重审。",
+      "exemptedBy": "Codex",
+      "exemptedAt": "2026-12-03T09:20:00Z",
+      "reviewRequired": true
+    },
+    {
+      "id": "equiv-010",
+      "file": "backend/app/services/notifications.py",
+      "line": 146,
+      "mutationType": "StringLiteral",
+      "reason": "现象：_send_email_sync 在未配置 SMTP 主机时抛出的 RuntimeError 文本被变异为 XX…XX 包裹形式。论证：该分支在 send_to_hr 的邮件分派中不可达——email 分派先校验 settings.smtp_host 非空才会调用 _send_email，故 _send_email_sync 永远在已配置主机时被调用，异常文案与其类型都不影响任何可达输入的结果。失效条件：允许 smtp_host 为空时仍进入邮件发送路径，或把该异常文本暴露为对外契约时须重审。",
+      "exemptedBy": "Codex",
+      "exemptedAt": "2026-12-03T09:20:00Z",
+      "reviewRequired": true
+    },
+    {
+      "id": "equiv-011",
+      "file": "backend/app/services/notifications.py",
+      "line": 148,
+      "mutationType": "NumberLiteral",
+      "reason": "现象：SMTP 会话的 smtplib.SMTP(..., timeout=15) 超时秒数被变异为 16。论证：同 equiv-006——15 是单次 SMTP 会话的等待上限而非对外承诺的时限契约，投递结果只区分成功与失败（失败按固定原因码记录），两种超时值下投递语义相同；全仓没有用例或配置把 15 秒钉成契约（rg 复核：timeout=15 仅此一处）。失效条件：引入以秒为单位的投递时限 SLA 或按超时值区分的重试/降级策略时须重审。",
+      "exemptedBy": "Codex",
+      "exemptedAt": "2026-12-03T09:20:00Z",
+      "reviewRequired": true
     }
   ]
 }

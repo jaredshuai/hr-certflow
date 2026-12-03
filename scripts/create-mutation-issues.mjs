@@ -1,21 +1,26 @@
 /**
  * scripts/create-mutation-issues.mjs
- * @version 1.0.0
+ * @version 1.1.0
  *
  * 补测 issue 创建脚本（夜跑闭环 M2）：读取统一变异体报告
- * （docs/formats/unified-mutation-report.md，契约 v1.1），按消费者约定
+ * （docs/formats/unified-mutation-report.md，契约 v1.2），按消费者约定
  * 过滤 status === 'Survived'，应用 .equivalent-mutants.json 豁免
- * （docs/formats/equivalent-mutants.md，file+line+mutationType 三元组匹配），
- * 按 file 字段精确分组，为每组产出双轨输出（docs/formats/mutation-issue-template.md，
- * 契约 v1.0）：
+ * （docs/formats/equivalent-mutants.md，file+line+mutationType 三元组匹配；
+ * 未显式传 --exemptions 时若 cwd 存在 .equivalent-mutants.json 自动加载，
+ * 可用 --no-exemptions 关闭），按 file 字段精确分组并可选按最小存活体阈值
+ * 过滤（--min-survivors / MUTATION_MIN_SURVIVORS，默认 1），为每组产出双轨
+ * 输出（docs/formats/mutation-issue-template.md，契约 v1.1）：
  *   - GitHub issue（人读，经 gh CLI 创建，标题 [Mutation] {file} - N survivors，
- *     标签 mutation + nightly，body 三小节固定）；
+ *     默认标签 mutation + nightly、支持 --labels/--label 与
+ *     MUTATION_ISSUE_LABELS 自定义并始终保留 mutation + nightly，body
+ *     三小节固定，内置行区间轻量聚类概览与可选 nativeId）；
  *   - 机读队列文件 .mutation-queue/{file}.json（agent 解析；实跑创建组带
  *     新编号、去重跳过组带既有 open issue 编号，dry-run 省略 issueNumber）。
  *
  * 模式：
- *   默认（无模式旗标）实跑模式：先经 gh label list/create 确保标签存在，
- *                     再用 gh issue list 做客户端前缀去重
+ *   默认（无模式旗标）实跑模式：先经 gh label list --limit 1000 / label
+ *                     create 确保标签存在，再用 gh issue list --state open
+ *                     --label mutation --limit 1000 做客户端前缀去重
  *                     （[Mutation] {file} -  + mutation 标签 + open 状态），
  *                     已有 open issue 的组跳过并计数，其余经
  *                     gh issue create --title --body-file --label 创建。
@@ -28,9 +33,11 @@
  *   --create-issues   兼容 no-op：实跑已是默认行为，传入不改变模式
  *                     （与 --dry-run 同用时按预览处理）。
  *
- * 可选：--exemptions <path> 指定豁免文件（缺省不过滤；文件缺失/畸形/schema
- * 非法退出码 1）；--output <path> 写 manifest（issue 列表 + 元数据 + 四计数
- * 摘要）；--assignee <login> 把本轮创建的 issue 指派给同一用户（仅实跑）。
+ * 可选：--exemptions <path> 指定豁免文件（缺省自动探测 .equivalent-mutants.json，
+ *       文件缺失/畸形/schema 非法退出码 1）；--no-exemptions 禁用自动加载；
+ *       --labels <csv> / --label <name>（及环境变量 MUTATION_ISSUE_LABELS）
+ *       配置标签；--min-survivors <N>（及环境变量 MUTATION_MIN_SURVIVORS）过滤
+ *       低噪文件组；--output <path> 写 manifest；--assignee <login> 指派。
  * 失配（陈旧）豁免条目不报错，在摘要与 manifest 的 staleExemptionIds 留痕。
  *
  * 测试钩子：环境变量 MUTATION_ISSUES_GH 可用 "|"-分隔的 argv 前缀替换 gh
@@ -55,8 +62,9 @@ import path from 'node:path';
 /** 统一报告允许的顶层字段（契约 §1，score 为 1.1 起可选）。 */
 const REPORT_TOP_KEYS = new Set(['tool', 'timestamp', 'mutants', 'score']);
 
-/** mutant 对象的八字段（契约 §2，全部必填）。 */
-const MUTANT_KEYS = ['id', 'file', 'line', 'column', 'mutationType', 'original', 'mutated', 'status'];
+/** mutant 对象的八必填字段（契约 §2）与允许字段（含可选 nativeId）。 */
+const MUTANT_REQUIRED_KEYS = ['id', 'file', 'line', 'column', 'mutationType', 'original', 'mutated', 'status'];
+const MUTANT_ALLOWED_KEYS = [...MUTANT_REQUIRED_KEYS, 'nativeId'];
 
 /** mutationType 闭合枚举（契约 §4，25 值）。 */
 const MUTATION_TYPES = new Set([
@@ -107,8 +115,29 @@ const TOOLS = new Set(['stryker', 'mutmut']);
 /** 豁免条目的八字段（equivalent-mutants.md §3，全部必填）。 */
 const EXEMPTION_KEYS = ['id', 'file', 'line', 'mutationType', 'reason', 'exemptedBy', 'exemptedAt', 'reviewRequired'];
 
-/** 需要取值的命令行旗标。 */
-const VALUE_FLAGS = new Set(['--input', '--exemptions', '--output', '--assignee']);
+/** 单值选项到参数字段的唯一映射；--label 在赋值前单独走 repeatable 分支。 */
+const VALUE_FLAG_PROPS = {
+  input: 'input',
+  exemptions: 'exemptions',
+  output: 'output',
+  assignee: 'assignee',
+  labels: 'labels',
+  label: 'extraLabels',
+  'min-survivors': 'minSurvivorsRaw'
+};
+const BOOLEAN_FLAGS = new Set(['--help', '-h', '--dry-run', '--create-issues', '--no-exemptions']);
+
+/** 默认豁免文件名（契约 §1，项目根目录）。 */
+const DEFAULT_EXEMPTIONS_FILE = '.equivalent-mutants.json';
+
+/** 去重列表抓取上限，避开 gh issue list 默认 30 条截断。 */
+const GH_LIST_LIMIT = '1000';
+
+/** 轻量行区间聚类最大相邻行间隔（含首尾跨越 ≤5 行合并展示）。 */
+const CLUSTER_LINE_GAP = 5;
+
+/** GitHub issue body 的 65,536 字符硬上限。 */
+const MAX_ISSUE_BODY_CHARS = 65536;
 
 /** ISO-8601 UTC 全时刻（契约 §1 / equivalent-mutants.md §3.7）。 */
 const ISO_UTC_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/;
@@ -122,11 +151,15 @@ const MANIFEST_VERSION = '1.0';
 /** 队列目录（模板契约 §4.1，相对运行目录）。 */
 const QUEUE_DIR = '.mutation-queue';
 
-/** issue 标签（模板契约 §5，建议色与描述）。 */
-const ISSUE_LABELS = [
-  { name: 'mutation', color: 'B60205', description: '夜跑变异测试：存活变异体补测' },
-  { name: 'nightly', color: '1D76DB', description: '由夜跑自动补强闭环创建' }
-];
+/** 默认 issue 标签列表（模板契约 §5）。 */
+const DEFAULT_ISSUE_LABELS = ['mutation', 'nightly'];
+
+/** 内置标签建议色与描述；自定义/路由标签按默认元数据创建。 */
+const BUILTIN_LABEL_META = {
+  mutation: { color: 'B60205', description: '夜跑变异测试：存活变异体补测' },
+  nightly: { color: '1D76DB', description: '由夜跑自动补强闭环创建' }
+};
+const CUSTOM_LABEL_META = { color: '5319E7', description: '夜跑变异测试：自定义/路由标签' };
 
 /**
  * 补测指引固定文案（模板契约 §3.4，逐字使用，不得改写）。
@@ -160,13 +193,95 @@ function isoTimestampUtc() {
 }
 
 /**
+ * 解析逗号分隔的标签串。
+ * @param {string} raw - 原始标签字符串
+ * @param {string} sourceLabel - 来源描述（报错用）
+ * @returns {string[]} 非空标签数组
+ */
+function parseLabelList(raw, sourceLabel) {
+  const parts = String(raw)
+    .split(',')
+    .map((part) => part.trim())
+    .filter((part) => part !== '');
+  if (parts.length === 0) {
+    throw new CliError(`${sourceLabel} must contain at least one non-empty label`);
+  }
+  return parts;
+}
+
+/**
+ * 解析最终标签集合：--labels 覆盖环境变量 MUTATION_ISSUE_LABELS（空白视为未设），
+ * 缺省回退 DEFAULT_ISSUE_LABELS；--label 在基础列表上追加；去重保序并确保
+ * 始终携带 mutation + nightly，分别维持去重锚点与夜跑来源过滤。
+ * @param {{labels?: string, extraLabels: string[]}} args - CLI 参数
+ * @returns {string[]} 标签名称数组
+ */
+function resolveIssueLabels(args) {
+  let base;
+  if (args.labels !== undefined) {
+    base = parseLabelList(args.labels, '--labels');
+  } else if (process.env.MUTATION_ISSUE_LABELS !== undefined && process.env.MUTATION_ISSUE_LABELS.trim() !== '') {
+    base = parseLabelList(process.env.MUTATION_ISSUE_LABELS, 'MUTATION_ISSUE_LABELS');
+  } else {
+    base = [...DEFAULT_ISSUE_LABELS];
+  }
+  const combined = [...base, ...args.extraLabels];
+  const deduped = [];
+  const seen = new Set();
+  for (const name of combined) {
+    if (!seen.has(name)) {
+      seen.add(name);
+      deduped.push(name);
+    }
+  }
+  return [
+    ...DEFAULT_ISSUE_LABELS,
+    ...deduped.filter((name) => !DEFAULT_ISSUE_LABELS.includes(name))
+  ];
+}
+
+/**
+ * 解析最小可行动存活体阈值（>= 1 整数）：--min-survivors 覆盖环境变量
+ * MUTATION_MIN_SURVIVORS（空串视为未设，默认 1）。
+ * @param {string|undefined} cliValue - --min-survivors 原值
+ * @returns {number} 阈值整数
+ */
+function resolveMinSurvivors(cliValue) {
+  let raw = cliValue;
+  let source = '--min-survivors';
+  if (raw === undefined) {
+    const envVal = process.env.MUTATION_MIN_SURVIVORS;
+    if (envVal === undefined || envVal.trim() === '') {
+      return 1;
+    }
+    raw = envVal.trim();
+    source = 'MUTATION_MIN_SURVIVORS';
+  }
+  if (!/^\d+$/.test(String(raw))) {
+    throw new CliError(`${source} must be an integer >= 1, got ${JSON.stringify(raw)}`);
+  }
+  const parsed = Number(raw);
+  if (!Number.isSafeInteger(parsed) || parsed < 1) {
+    throw new CliError(`${source} must be an integer >= 1, got ${JSON.stringify(raw)}`);
+  }
+  return parsed;
+}
+
+/**
  * 解析命令行参数。
  * @param {string[]} argv - process.argv.slice(2)
- * @returns {{help: boolean, dryRun: boolean, createIssues: boolean,
- *            input?: string, exemptions?: string, output?: string, assignee?: string}}
+ * @returns {{help: boolean, dryRun: boolean, createIssues: boolean, noExemptions: boolean,
+ *            input?: string, exemptions?: string, output?: string, assignee?: string,
+ *            labels?: string, extraLabels: string[], minSurvivorsRaw?: string}}
  */
 function parseArgs(argv) {
-  const args = { help: false, dryRun: false, createIssues: false };
+  const args = {
+    help: false,
+    dryRun: false,
+    createIssues: false,
+    noExemptions: false,
+    extraLabels: []
+  };
   for (let i = 0; i < argv.length; i++) {
     const token = argv[i];
     if (token === '--help' || token === '-h') {
@@ -182,18 +297,34 @@ function parseArgs(argv) {
       args.createIssues = true;
       continue;
     }
-    if (!VALUE_FLAGS.has(token)) {
+    if (token === '--no-exemptions') {
+      args.noExemptions = true;
+      continue;
+    }
+    const valueName = token.startsWith('--') ? token.slice(2) : '';
+    if (!Object.hasOwn(VALUE_FLAG_PROPS, valueName)) {
       throw new CliError(`unknown option: ${token} (see --help)`);
     }
     if (i + 1 >= argv.length) {
       throw new CliError(`missing value for ${token}`);
     }
-    const key = token.slice(2);
-    const prop = key === 'input' || key === 'exemptions' || key === 'output' ? key : 'assignee';
+    const val = argv[++i];
+    const nextValueName = val.startsWith('--') ? val.slice(2) : '';
+    if (BOOLEAN_FLAGS.has(val) || Object.hasOwn(VALUE_FLAG_PROPS, nextValueName)) {
+      throw new CliError(`missing value for ${token}`);
+    }
+    if (token === '--label') {
+      args.extraLabels.push(...parseLabelList(val, '--label'));
+      continue;
+    }
+    const prop = VALUE_FLAG_PROPS[valueName];
     if (args[prop] !== undefined) {
       throw new CliError(`duplicate option: ${token}`);
     }
-    args[prop] = argv[++i];
+    args[prop] = val;
+  }
+  if (args.exemptions !== undefined && args.noExemptions) {
+    throw new CliError('--exemptions and --no-exemptions cannot be used together');
   }
   if (args.assignee !== undefined && args.dryRun) {
     throw new CliError('--assignee requires create mode (nothing is assigned with --dry-run)');
@@ -263,17 +394,18 @@ function isValidPosixPath(value) {
 /**
  * 校验字段集合：无未知字段、必填字段在场。
  * @param {object} obj - 待测对象
- * @param {string[]} allowed - 允许的字段
+ * @param {string[]} required - 必填字段
  * @param {string} label - 报错用的对象路径
+ * @param {string[]} [allowed=required] - 允许出现的字段（含可选字段）
  */
-function checkFieldSet(obj, allowed, label) {
+function checkFieldSet(obj, required, label, allowed = required) {
   const keys = Object.keys(obj);
   for (const key of keys) {
     if (!allowed.includes(key)) {
       throw new CliError(`${label}: unknown field "${key}" (allowed: ${allowed.join(', ')})`);
     }
   }
-  for (const key of allowed) {
+  for (const key of required) {
     if (!(key in obj)) {
       throw new CliError(`${label}: missing required field "${key}"`);
     }
@@ -324,7 +456,12 @@ function validateReport(data, filePath) {
     if (!isPlainObject(mutant)) {
       fail(`${label} is not an object`);
     }
-    checkFieldSet(mutant, MUTANT_KEYS, label);
+    checkFieldSet(mutant, MUTANT_REQUIRED_KEYS, label, MUTANT_ALLOWED_KEYS);
+    if ('nativeId' in mutant) {
+      if (typeof mutant.nativeId !== 'string' || !/^\S+$/.test(mutant.nativeId)) {
+        fail(`${label}.nativeId must be a non-empty non-whitespace string`);
+      }
+    }
     if (typeof mutant.id !== 'string' || !/^(stryker|mutmut)-\S+$/.test(mutant.id)) {
       fail(`${label}.id must match ^(stryker|mutmut)-\\S+$`);
     }
@@ -530,16 +667,68 @@ function pickFence(original, mutated) {
   return '`'.repeat(longest >= 3 ? longest + 1 : 3);
 }
 
+/** 表格单元格中的 code span：管道符转义，反引号串用更长围栏包裹。 */
+function tableCodeSpan(raw) {
+  const value = String(raw);
+  const longest = Math.max(0, ...(value.match(/`+/g) || []).map((run) => run.length));
+  const fence = '`'.repeat(longest + 1);
+  const padding = value.startsWith('`') || value.endsWith('`') ? ' ' : '';
+  return `${fence}${padding}${value.replace(/\|/g, '\\|')}${padding}${fence}`;
+}
+
+function issueBodyLength(body) {
+  return [...body].length;
+}
+
 /**
- * 渲染单个变异体小节（模板契约 §3.1/§3.2，占位符原样代入）。
+ * 对同一文件内的存活变异体按相邻行区间轻量聚类（相邻行距 ≤ CLUSTER_LINE_GAP 合并）。
+ * @param {object[]} mutants - 同文件变异体列表
+ * @returns {{startLine: number, endLine: number, lineRange: string, mutants: object[],
+ *            typeSummary: string}[]}
+ */
+function clusterMutantsByLine(mutants) {
+  const sorted = [...mutants].sort((a, b) => a.line - b.line || a.column - b.column);
+  const rawClusters = [];
+  for (const mutant of sorted) {
+    const last = rawClusters[rawClusters.length - 1];
+    if (last && mutant.line - last.endLine <= CLUSTER_LINE_GAP) {
+      last.endLine = Math.max(last.endLine, mutant.line);
+      last.mutants.push(mutant);
+    } else {
+      rawClusters.push({ startLine: mutant.line, endLine: mutant.line, mutants: [mutant] });
+    }
+  }
+  return rawClusters.map((cluster) => {
+    const typeCounts = new Map();
+    for (const mutant of cluster.mutants) {
+      typeCounts.set(mutant.mutationType, (typeCounts.get(mutant.mutationType) || 0) + 1);
+    }
+    const typeSummary = [...typeCounts.entries()]
+      .map(([type, count]) => (count > 1 ? `\`${type}\`×${count}` : `\`${type}\``))
+      .join(', ');
+    const lineRange = cluster.startLine === cluster.endLine
+      ? `L${cluster.startLine}`
+      : `L${cluster.startLine}-L${cluster.endLine}`;
+    return { ...cluster, lineRange, typeSummary };
+  });
+}
+
+/**
+ * 渲染单个变异体小节（模板契约 §3.1/§3.2，占位符原样代入；存在 nativeId 时一并展示）。
  * @param {object} mutant - 统一报告 mutant 对象
  * @param {string} fence - 围栏
+ * @param {string} tool - 报告顶层 tool
  * @returns {string[]} 行列表
  */
-function renderMutantSection(mutant, fence) {
-  return [
-    `### ${mutant.id}：line ${mutant.line}`,
-    '',
+function renderMutantSection(mutant, fence, tool) {
+  const lines = [`### ${mutant.id}：line ${mutant.line}`, ''];
+  if (mutant.nativeId !== undefined) {
+    const hint = tool === 'mutmut' && /^\d+$/.test(mutant.nativeId)
+      ? `（\`mutmut show ${mutant.nativeId}\` / \`mutmut apply ${mutant.nativeId}\`）`
+      : '';
+    lines.push(`- nativeId：\`${mutant.nativeId}\`${hint}`);
+  }
+  lines.push(
     `- column：${mutant.column}`,
     `- mutationType：\`${mutant.mutationType}\``,
     `- status：\`${mutant.status}\``,
@@ -556,7 +745,8 @@ function renderMutantSection(mutant, fence) {
     mutant.mutated,
     fence,
     ''
-  ];
+  );
+  return lines;
 }
 
 /**
@@ -577,8 +767,28 @@ function renderIssueBody(tool, timestamp, file, mutants, queuePath) {
       '以下清单与机读数据一致，处理方法见文末指引。'
   );
   lines.push('');
+  const clusters = clusterMutantsByLine(mutants);
+  const allNativeIds = mutants
+    .map((mutant) => mutant.nativeId)
+    .filter((value) => value !== undefined);
+  const nativeSummary = allNativeIds.length > 0
+    ? `；原生 ID：${allNativeIds.map((id) => `\`${id}\``).join(', ')}`
+    : '';
+  lines.push(`行区间聚类（共 ${mutants.length} 条，合并为 ${clusters.length} 个区间${nativeSummary}）：`);
+  lines.push('');
+  lines.push('| 区间 | 条数 | 变异类型 | ID / 原生 ID |');
+  lines.push('| --- | --- | --- | --- |');
+  for (const cluster of clusters) {
+    const idSummary = cluster.mutants
+      .map((mutant) => (mutant.nativeId !== undefined
+        ? `${tableCodeSpan(mutant.id)} (${tableCodeSpan(mutant.nativeId)})`
+        : tableCodeSpan(mutant.id)))
+      .join(', ');
+    lines.push(`| ${cluster.lineRange} | ${cluster.mutants.length} | ${cluster.typeSummary} | ${idSummary} |`);
+  }
+  lines.push('');
   for (const mutant of mutants) {
-    lines.push(...renderMutantSection(mutant, pickFence(mutant.original, mutant.mutated)));
+    lines.push(...renderMutantSection(mutant, pickFence(mutant.original, mutant.mutated), tool));
   }
   lines.push('## 机读数据');
   lines.push('');
@@ -587,7 +797,59 @@ function renderIssueBody(tool, timestamp, file, mutants, queuePath) {
   lines.push('## 补测指引');
   lines.push('');
   lines.push(GUIDE_TEXT);
-  return `${lines.join('\n')}\n`;
+  const body = `${lines.join('\n')}\n`;
+  return issueBodyLength(body) <= MAX_ISSUE_BODY_CHARS
+    ? body
+    : renderCompactIssueBody(tool, timestamp, file, mutants, queuePath, clusters);
+}
+
+/** 超长组保留聚类索引与完整机读队列，在任何 gh 调用前完成长度预算。 */
+function renderCompactIssueBody(tool, timestamp, file, mutants, queuePath, clusters) {
+  const assemble = (rows, omittedClusters, omittedMutants) => {
+    const lines = [
+      '## 存活变异体',
+      '',
+      `\`${file}\` 在 ${timestamp} 的夜跑中有 ${mutants.length} 个存活变异体（工具：${tool}）。以下清单与机读数据一致，处理方法见文末指引。`,
+      '',
+      `本组完整明细超过 GitHub 的 ${MAX_ISSUE_BODY_CHARS} 字符上限；以下仅展示可放入的聚类索引，全部 ID、nativeId、original 与 mutated 以机读队列为准。`,
+      '',
+      '| 区间 | 条数 | 变异类型 | ID / 原生 ID |',
+      '| --- | --- | --- | --- |',
+      ...rows
+    ];
+    if (omittedClusters > 0) {
+      lines.push('', `另有 ${omittedClusters} 个区间（${omittedMutants} 条）未在 issue 展开；请读取机读队列。`);
+    }
+    lines.push('', '## 机读数据', '', `补测 agent 读取：[${queuePath}](${queuePath})`,
+      '', '## 补测指引', '', GUIDE_TEXT);
+    return `${lines.join('\n')}\n`;
+  };
+
+  const rows = [];
+  let includedMutants = 0;
+  let index = 0;
+  for (; index < clusters.length; index++) {
+    const cluster = clusters[index];
+    const idSummary = cluster.mutants
+      .map((mutant) => (mutant.nativeId !== undefined
+        ? `${tableCodeSpan(mutant.id)} (${tableCodeSpan(mutant.nativeId)})`
+        : tableCodeSpan(mutant.id)))
+      .join(', ');
+    const row = `| ${cluster.lineRange} | ${cluster.mutants.length} | ${cluster.typeSummary} | ${idSummary} |`;
+    const candidateRows = [...rows, row];
+    const omittedClusters = clusters.length - index - 1;
+    const omittedMutants = mutants.length - includedMutants - cluster.mutants.length;
+    if (issueBodyLength(assemble(candidateRows, omittedClusters, omittedMutants)) > MAX_ISSUE_BODY_CHARS) {
+      break;
+    }
+    rows.push(row);
+    includedMutants += cluster.mutants.length;
+  }
+  const body = assemble(rows, clusters.length - index, mutants.length - includedMutants);
+  if (issueBodyLength(body) > MAX_ISSUE_BODY_CHARS) {
+    throw new CliError(`issue body for ${file} exceeds ${MAX_ISSUE_BODY_CHARS} characters even without detail sections`);
+  }
+  return body;
 }
 
 /**
@@ -645,6 +907,12 @@ function removeStaleQueueFile(queuePath) {
   fs.rmSync(queuePath, { force: true });
 }
 
+/** 本轮仍存活但被豁免或阈值压制的文件，其旧队列与预览都必须失效。 */
+function removeSuppressedGroupFiles(file) {
+  removeStaleQueueFile(queuePathFor(file));
+  removeStaleQueueFile(previewPathFor(file));
+}
+
 /**
  * 解析 gh 可执行 argv：默认 ['gh']，可用 MUTATION_ISSUES_GH 换成
  * "|"-分隔的 argv 前缀（测试钩子）。
@@ -681,12 +949,13 @@ function runGh(ghArgs) {
 }
 
 /**
- * 确保标签存在（模板契约 §5）：先 gh label list，缺哪个补哪个；已存在的
- * 同名标签不改动；并发创建的 "already exists" 容忍。
+ * 确保标签存在（模板契约 §5）：先 gh label list --limit 1000，缺哪个补哪个；
+ * 已存在的同名标签不改动；并发创建的 "already exists" 容忍。
+ * @param {string[]} labels - 需要确保存在的标签名列表
  * @returns {void}
  */
-function ensureLabels() {
-  const stdout = runGh(['label', 'list', '--json', 'name']);
+function ensureLabels(labels) {
+  const stdout = runGh(['label', 'list', '--limit', GH_LIST_LIMIT, '--json', 'name']);
   let names;
   try {
     const parsed = JSON.parse(stdout);
@@ -694,22 +963,26 @@ function ensureLabels() {
   } catch (err) {
     throw new GhError(`failed to parse gh label list output as JSON: ${err.message} (output: ${stdout.trim().slice(0, 200)})`);
   }
-  for (const label of ISSUE_LABELS) {
-    if (names.has(label.name)) {
+  for (const name of labels) {
+    if (names.has(name)) {
       continue;
     }
+    const meta = Object.hasOwn(BUILTIN_LABEL_META, name) ? BUILTIN_LABEL_META[name] : CUSTOM_LABEL_META;
     try {
       runGh([
         'label',
         'create',
-        label.name,
         '--color',
-        label.color,
+        meta.color,
         '--description',
-        label.description
+        meta.description,
+        '--',
+        name
       ]);
+      names.add(name);
     } catch (err) {
       if (err instanceof GhError && /already exists/i.test(err.message)) {
+        names.add(name);
         continue;
       }
       throw err;
@@ -718,11 +991,23 @@ function ensureLabels() {
 }
 
 /**
- * 取回 open 状态、带 mutation 标签的 issue 候选（模板契约 §7 检索约定）。
+ * 取回 open 状态、带 mutation 标签的 issue 候选（模板契约 §7 检索约定；
+ * 传入 --limit 1000 避免 gh 默认 30 条截断导致去重漏判）。
  * @returns {{number: number, title: string}[]}
  */
 function fetchOpenMutationIssues() {
-  const stdout = runGh(['issue', 'list', '--state', 'open', '--label', 'mutation', '--limit', '1000', '--json', 'number,title']);
+  const stdout = runGh([
+    'issue',
+    'list',
+    '--state',
+    'open',
+    '--label',
+    'mutation',
+    '--limit',
+    GH_LIST_LIMIT,
+    '--json',
+    'number,title'
+  ]);
   try {
     const parsed = JSON.parse(stdout);
     if (!Array.isArray(parsed)) {
@@ -757,22 +1042,22 @@ function parseIssueUrl(stdout) {
  * @param {string} title - issue 标题
  * @param {string} body - body 全文
  * @param {string} bodyFile - 已写好的 body 临时文件路径
+ * @param {string[]} labels - issue 标签列表
  * @param {string|undefined} assignee - 可选指派
  * @returns {{number: number, url: string}}
  */
-function createIssue(title, body, bodyFile, assignee) {
+function createIssue(title, body, bodyFile, labels, assignee) {
   const ghArgs = [
     'issue',
     'create',
     '--title',
     title,
     '--body-file',
-    bodyFile,
-    '--label',
-    'mutation',
-    '--label',
-    'nightly'
+    bodyFile
   ];
+  for (const label of labels) {
+    ghArgs.push('--label', label);
+  }
   if (assignee) {
     ghArgs.push('--assignee', assignee);
   }
@@ -817,10 +1102,14 @@ function printHelp() {
     'per group (docs/formats/mutation-issue-template.md): a human-readable GitHub issue',
     'and a machine-readable queue file .mutation-queue/{file}.json for agents.',
     '',
+    'Default mode creates GitHub issues (ensuring labels via `gh label list --limit 1000`,',
+    'deduplicating against open `[Mutation] {file} - ` issues with `--limit 1000`, and',
+    'calling `gh issue create`), while writing `.mutation-queue/{file}.json`.',
+    '',
     'Modes:',
-    '  default (no mode flag)  Create: ensure labels (gh label list/create),',
-    '                          dedup against open issues (prefix "[Mutation] {file} - "',
-    '                          + mutation label), then create via gh issue create.',
+    '  default (no mode flag)  Create: ensure labels, dedup against open issues',
+    '                          (prefix "[Mutation] {file} - " + mutation label,',
+    '                          --limit 1000), then create via gh issue create.',
     '  --dry-run               Preview: write queue files and body previews',
     '                          (.mutation-queue/{file}.body.md); never calls gh.',
     '  --create-issues         Accepted as a no-op for backward compatibility;',
@@ -828,13 +1117,22 @@ function printHelp() {
     '                          --dry-run it stays in preview mode.',
     '',
     'Options:',
-    '  --input <path>       Unified mutation report JSON (required)',
-    '  --exemptions <path>  .equivalent-mutants.json; missing file, invalid JSON or',
-    '                       schema exit with code 1 (default: no filtering)',
-    '  --output <path>      Write a manifest JSON (issue list + metadata + summary)',
-    '  --assignee <login>   Assign created issues to this user (create mode only;',
-    '                       refused together with --dry-run)',
-    '  -h, --help           Show this help and exit',
+    '  --input <path>        Unified mutation report JSON (required)',
+    '  --exemptions <path>   .equivalent-mutants.json; missing file, invalid JSON or',
+    '                        schema exit with code 1 (default: auto-loads',
+    '                        .equivalent-mutants.json in cwd if present)',
+    '  --no-exemptions       Disable auto-loading .equivalent-mutants.json from cwd',
+    '  --labels <csv>        Comma-separated issue labels (overrides',
+    '                        MUTATION_ISSUE_LABELS; default: mutation,nightly;',
+    '                        "mutation" and "nightly" are always kept)',
+    '  --label <name>        Append extra label(s), repeatable (e.g. route:*)',
+    '  --min-survivors <N>   Minimum post-exemption survivors in a file group to',
+    '                        open an issue / queue entry (overrides',
+    '                        MUTATION_MIN_SURVIVORS; integer >= 1, default: 1)',
+    '  --output <path>       Write a manifest JSON (issue list + metadata + summary)',
+    '  --assignee <login>    Assign created issues to this user (create mode only;',
+    '                        refused together with --dry-run)',
+    '  -h, --help            Show this help and exit',
     '',
     'Output:',
     '  Queue file .mutation-queue/{file}.json: { version: "1.0", file, tool, timestamp,',
@@ -858,16 +1156,22 @@ function printHelp() {
     '',
     'Issue contract:',
     '  Title: "[Mutation] {file} - N survivors" (always plural; N is the count at',
-    '  creation time). Labels: mutation + nightly. Body: three fixed sections',
-    '  (survivor list, machine-readable data link, fixed testing guide).',
+    '  creation time). Labels: default mutation + nightly (configurable via',
+    '  --labels/--label/MUTATION_ISSUE_LABELS, always keeping "mutation" and',
+    '  "nightly"). Body:',
+    '  three fixed sections (survivor list with line-range clustering overview,',
+    '  optional nativeId, machine-readable data link, fixed testing guide). Bodies over',
+    '  65,536 Unicode code points use a compact queue-backed overview before any gh call.',
     '  Dedup key: open issue whose title starts with "[Mutation] {file} - " and has',
-    '  the mutation label; matches are skipped and counted, and their queue file',
-    '  carries the existing issue number as issueNumber. Closed same-name issues do',
-    '  not block new ones.',
+    '  the mutation label (fetched with --limit 1000); matches are skipped and',
+    '  counted, and their queue file carries the existing issue number.',
     '',
     'Environment:',
-    '  MUTATION_ISSUES_GH  "|"-separated argv prefix replacing gh (testing hook),',
-    '                      e.g. "node|C:/tools/fake-gh.mjs"',
+    '  MUTATION_ISSUES_GH     "|"-separated argv prefix replacing gh (testing hook),',
+    '                         e.g. "node|C:/tools/fake-gh.mjs"',
+    '  MUTATION_ISSUE_LABELS  Comma-separated base labels (overridden by --labels)',
+    '  MUTATION_MIN_SURVIVORS Minimum survivors per file group (overridden by',
+    '                         --min-survivors; integer >= 1, default 1)',
     '',
     'Examples:',
     '  node scripts/create-mutation-issues.mjs --input unified-mutation-report.json',
@@ -914,16 +1218,43 @@ function main(argv) {
   // --create-issues 为兼容 no-op，不再参与模式判定。
   const createMode = !args.dryRun;
 
+  const labels = resolveIssueLabels(args);
+  const minSurvivors = resolveMinSurvivors(args.minSurvivorsRaw);
+
   const report = validateReport(readJsonFile(args.input, 'unified mutation report'), args.input);
   const survivors = report.mutants.filter((mutant) => mutant.status === 'Survived');
   const nonSurvivedDropped = report.mutants.length - survivors.length;
 
-  const exemptions = args.exemptions
-    ? validateExemptions(readJsonFile(args.exemptions, 'exemptions file'), args.exemptions)
+  let exemptionsFile = null;
+  if (args.exemptions !== undefined) {
+    exemptionsFile = args.exemptions;
+  } else if (!args.noExemptions && fs.existsSync(DEFAULT_EXEMPTIONS_FILE)) {
+    exemptionsFile = DEFAULT_EXEMPTIONS_FILE;
+  }
+  const exemptions = exemptionsFile !== null
+    ? validateExemptions(readJsonFile(exemptionsFile, 'exemptions file'), exemptionsFile)
     : null;
   const applied = applyExemptions(survivors, exemptions);
 
-  const groups = groupByFile(applied.kept);
+  const currentSurvivorGroups = groupByFile(survivors);
+  const allGroups = groupByFile(applied.kept);
+  const groups = [];
+  let belowThresholdGroups = 0;
+  let belowThresholdMutants = 0;
+  for (const group of allGroups) {
+    if (group.mutants.length < minSurvivors) {
+      belowThresholdGroups++;
+      belowThresholdMutants += group.mutants.length;
+    } else {
+      groups.push(group);
+    }
+  }
+  const activeFiles = new Set(groups.map((group) => group.file));
+  for (const group of currentSurvivorGroups) {
+    if (!activeFiles.has(group.file)) {
+      removeSuppressedGroupFiles(group.file);
+    }
+  }
   const plans = groups.map((group) => {
     const queuePath = queuePathFor(group.file);
     return {
@@ -943,7 +1274,7 @@ function main(argv) {
   let issuesCreated = 0;
   let issuesSkipped = 0;
   if (createMode && plans.length > 0) {
-    ensureLabels();
+    ensureLabels(labels);
     const existing = fetchOpenMutationIssues().sort((a, b) => a.number - b.number);
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mutation-issue-body-'));
     try {
@@ -965,7 +1296,7 @@ function main(argv) {
         fs.writeFileSync(bodyFile, plan.body, 'utf8');
         // 创建 gh 调用前先失效该组旧队列文件：失败时不留上一轮陈旧条目
         removeStaleQueueFile(plan.queuePath);
-        const created = createIssue(plan.title, plan.body, bodyFile, args.assignee);
+        const created = createIssue(plan.title, plan.body, bodyFile, labels, args.assignee);
         plan.status = 'created';
         plan.issueNumber = created.number;
         plan.issueUrl = created.url;
@@ -992,7 +1323,7 @@ function main(argv) {
       timestamp: report.timestamp,
       generatedAt: isoTimestampUtc(),
       input: args.input,
-      exemptionsFile: args.exemptions || null,
+      exemptionsFile,
       summary: {
         totalMutants: report.mutants.length,
         exempted: applied.exemptedCount,
@@ -1001,18 +1332,20 @@ function main(argv) {
         issuesSkipped
       },
       staleExemptionIds: applied.staleIds,
-      issues: plans.map((plan) => ({
-        file: plan.file,
-        title: plan.title,
-        labels: ['mutation', 'nightly'],
-        queuePath: plan.queuePath,
-        ...(createMode ? {} : { previewPath: plan.previewPath }),
-        mutantCount: plan.mutants.length,
-        mutantIds: plan.mutants.map((mutant) => mutant.id),
-        status: plan.status,
-        ...(plan.status === 'created' ? { issueNumber: plan.issueNumber, issueUrl: plan.issueUrl } : {}),
-        ...(plan.status === 'skipped' ? { skippedIssueNumber: plan.skippedIssueNumber } : {})
-      }))
+      issues: plans.map((plan) => {
+        return {
+          file: plan.file,
+          title: plan.title,
+          labels: [...labels],
+          queuePath: plan.queuePath,
+          ...(createMode ? {} : { previewPath: plan.previewPath }),
+          mutantCount: plan.mutants.length,
+          mutantIds: plan.mutants.map((mutant) => mutant.id),
+          status: plan.status,
+          ...(plan.status === 'created' ? { issueNumber: plan.issueNumber, issueUrl: plan.issueUrl } : {}),
+          ...(plan.status === 'skipped' ? { skippedIssueNumber: plan.skippedIssueNumber } : {})
+        };
+      })
     };
     writeTextFile(args.output, `${JSON.stringify(manifest, null, 2)}\n`);
   }
@@ -1022,6 +1355,11 @@ function main(argv) {
   process.stdout.write(`create-mutation-issues: exempted: ${applied.exemptedCount}\n`);
   if (nonSurvivedDropped > 0) {
     process.stdout.write(`create-mutation-issues: non-survived dropped: ${nonSurvivedDropped}\n`);
+  }
+  if (belowThresholdGroups > 0) {
+    process.stdout.write(
+      `create-mutation-issues: skipped below min-survivors (${minSurvivors}): ${belowThresholdGroups} groups (${belowThresholdMutants} mutants)\n`
+    );
   }
   process.stdout.write(`create-mutation-issues: issues created: ${issuesCreated}\n`);
   process.stdout.write(`create-mutation-issues: issues skipped: ${issuesSkipped}\n`);
