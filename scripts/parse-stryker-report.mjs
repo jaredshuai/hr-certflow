@@ -1,11 +1,11 @@
 /**
  * scripts/parse-stryker-report.mjs
- * @version 1.0.0
+ * @version 1.1.0
  *
  * Stryker JSON 报告解析器（夜跑闭环 M2）：读取 StrykerJS 的 JSON 报告
  * （默认产物 reports/mutation/mutation.json，接受 v6/v7 形态，见 --help），
  * 提取 status === 'Survived' 的变异体，转换为统一变异体报告格式
- * （docs/formats/unified-mutation-report.md，契约 v1.1）：
+ * （docs/formats/unified-mutation-report.md，契约 v1.2）：
  *   { tool: 'stryker', timestamp, mutants: [...], score }
  * mutant 字段 id/file/line/column/mutationType/original/mutated/status 按契约
  * §2/§3 归一化：id 前缀 stryker-（原生 id 转字符串）；Stryker 报告坐标已为
@@ -341,7 +341,7 @@ function resolveScore(data, stats, sourcePath) {
 }
 
 /**
- * 组装统一报告（顶层恰好 tool/timestamp/mutants/score，契约 v1.1）。
+ * 组装统一报告（顶层恰好 tool/timestamp/mutants/score，契约 v1.2）。
  * @param {object[]} mutants - 已排序的存活变异体
  * @param {number} score - 变异分数
  * @returns {{tool: string, timestamp: string, mutants: object[], score: number}}
@@ -374,7 +374,7 @@ function printHelp() {
     '',
     'Parse a Stryker JSON mutation report (reports/mutation/mutation.json), keep the',
     'mutants with status "Survived", and convert them to the unified mutation report',
-    'format (docs/formats/unified-mutation-report.md, contract v1.1).',
+    'format (docs/formats/unified-mutation-report.md, contract v1.2).',
     '',
     'Options:',
     '  --input <path>     Path to the Stryker JSON report (required)',

@@ -2,26 +2,29 @@
 # -*- coding: utf-8 -*-
 """
 scripts/parse_mutmut_report.py
-@version 1.0.0
+@version 1.1.0
 
 mutmut 结果解析器（夜跑闭环 M2）：读取 mutmut 的运行输出文本捕获、结果导出
 JSON 或原生 .mutmut-cache（SQLite），提取 Survived / Suspicious 两类变异体，
-转换为统一变异体报告格式（docs/formats/unified-mutation-report.md，契约 v1.1）：
+转换为统一变异体报告格式（docs/formats/unified-mutation-report.md，契约 v1.2）：
     { tool: 'mutmut', timestamp, mutants: [...], score? }
 mutant 字段 id/file/line/column/mutationType/original/mutated/status 按契约
-§2/§3 归一化：id 为 mutmut-<序号>（按 §3.5 排序后从 1 起数）；mutmut 原生
-数据缺列号时按 diff 行内差异位置计算，整行/多行片段回退填 1；original 取
-mutmut show diff 的 - 行、mutated 取 + 行（剥离 diff 前缀），单行对按词法
-记号求最小替换片段（对齐契约 §7.2 示例口径），无法求出时回退整行；
-mutationType 按 §4.2 映射表从 diff 文本归类，归类不了写 Unknown 并向 stderr
-打警告；路径仅归一分隔符与 ./ 前缀，大小写逐字保留；mutants 按
+§2/§3 归一化，有明确来源时附加可选 nativeId（对应 mutmut show/apply 的原生
+mutant ID）：id 仍保留 mutmut-<序号>（按 §3.5 排序后从 1 起数）以向后兼容；
+mutmut 原生数据缺列号时按 diff 行内差异位置计算，整行/多行片段回退填 1；
+original 取 mutmut show diff 的 - 行、mutated 取 + 行（剥离 diff 前缀），
+单行对按词法记号求最小替换片段（对齐契约 §7.2 示例口径），无法求出时回退整行；
+mutationType 按 §4.2 映射表从 diff 文本归类（覆盖 mutmut 2.x 的 XX...XX
+字符串/f-string、实参/赋值/下标/lambda 替换为 None、位运算与类型注解 |<->&、
+复合赋值、~ 一元运算、dict 关键字 XX 与 deepcopy->copy），归类不了写 Unknown
+并向 stderr 打警告；路径仅归一分隔符与 ./ 前缀，大小写逐字保留；mutants 按
 file/line/column 升序。
 分数：导出 JSON 显式分数（metrics.mutationScore → mutationScore → score）
 原样记录；否则按检出口径 round2((killed+timeout)/total*100)（Timeout 计入
 检出、Suspicious 不计入，与 mutation-baseline.mjs 同口径）；文本捕获的分数
 统计以节标题计数（如 "Killed (9) Survived (1)"）为权威口径，逐行条目仅在
 节标题无计数时回退参与统计；变异范围为空记 100；纯 show diff 捕获无运行
-统计，省略 score 字段（契约 v1.1 可选）。
+统计，省略 score 字段（契约 v1.2 可选）。
 输入形态（自动识别，详见 --help）：(1) mutmut 文本捕获 = `mutmut results`
 输出（状态节 + path:line 条目，进度噪声行忽略）+ `mutmut show` 的 unified
 diff 块，survived/suspicious 条目必须有配对 diff，否则报错退出；
@@ -128,7 +131,9 @@ SUMMARY_COUNT_RE = re.compile(
 )
 
 # results 条目："<path>.py:<line>"，容忍 ":<col>" 与 " - Mutation <n>" 后缀。
-ENTRY_RE = re.compile(r'^\s*(?P<path>\S+?\.py):(?P<line>\d+)(?::\d+)?\s*(?:-\s*.*)?$')
+ENTRY_RE = re.compile(
+    r'^\s*(?P<path>\S+?\.py):(?P<line>\d+)(?::\d+)?\s*(?:-\s*(?:Mutation\s+(?P<native_id>\S+)(?:\s.*)?|.*))?$'
+)
 
 # mutmut show 的 unified diff 头与 hunk 头。
 DIFF_OLD_RE = re.compile(r'^--- (?:a/)?(?P<path>.+?)\s*$')
@@ -144,13 +149,18 @@ SHOW_MARKER_RE = re.compile(r'^#\s*mutant\s+(\d+)\s*$', re.IGNORECASE)
 SHOW_FILE_HEADER_RE = re.compile(r'^-{4,}\s.*\s-{4,}$')
 
 # 词法记号：空白、多字符运算符优先、词、单字符标点（用于最小片段与列号）。
-TOKEN_RE = re.compile(r'\s+|\*\*|//|<<|>>|<=|>=|==|!=|->|\w+|[^\w\s]')
+TOKEN_RE = re.compile(
+    r'\s+|\*\*=|//=|<<=|>>=|\+=|-=|\*=|/=|%=|&=|\|=|\^=|\*\*|//|<<|>>|<=|>=|==|!=|->|\w+|[^\w\s]'
+)
 
 EQ_TOKENS = ('==', '!=', 'is', 'is not', 'in', 'not in')
 CMP_TOKENS = ('<', '<=', '>', '>=')
 ARITH_TOKENS = ('+', '-', '*', '/', '//', '%', '**')
+BITWISE_TOKENS = ('&', '|', '^', '<<', '>>')
+COMPOUND_ASSIGN_TOKENS = ('+=', '-=', '*=', '/=', '//=', '%=', '**=', '<<=', '>>=', '&=', '|=', '^=', '~=')
 LOGIC_TOKENS = ('and', 'or')
 KEYWORD_LITERALS = ('None', 'True', 'False')
+STRING_LITERAL_RE = re.compile(r'^(?P<prefix>[rRuUbBfF]{0,2})(?P<quote>["\']).*(?P=quote)$', re.DOTALL)
 
 
 def round2(value):
@@ -321,8 +331,22 @@ def _is_number(text):
         return False
 
 
+def _is_string_literal_pair(old, new):
+    m_old = STRING_LITERAL_RE.match(old)
+    m_new = STRING_LITERAL_RE.match(new)
+    if not (m_old and m_new):
+        return False
+    return (m_old.group('prefix').lower() == m_new.group('prefix').lower()
+            and m_old.group('quote') == m_new.group('quote'))
+
+
+def _is_mutmut_string_wrap(raw_old, raw_new):
+    """识别 mutmut 2.x 字符串/f-string 变异（在内容两端包裹 XX，含空串 '' -> 'XXXX'）。"""
+    return raw_new == 'XX' + raw_old + 'XX' or raw_old == 'XX' + raw_new + 'XX'
+
+
 def _classify_tokens(old, new):
-    """契约 §4.2 映射表第 1-10 行的记号级匹配；命中返回类型，未命中返回 None。"""
+    """契约 §4.2 映射表的记号级匹配；命中返回类型，未命中返回 None。"""
     if old == new:
         return None
     if old in EQ_TOKENS and new in EQ_TOKENS:
@@ -335,30 +359,44 @@ def _classify_tokens(old, new):
         return 'NegateCondition'
     if old in ARITH_TOKENS and new in ARITH_TOKENS:
         return 'ArithmeticOperator'
-    if old in ('+', '-') and new == '':
+    if old in BITWISE_TOKENS and new in BITWISE_TOKENS:
+        return 'ArithmeticOperator'
+    if ((old in COMPOUND_ASSIGN_TOKENS and (new in COMPOUND_ASSIGN_TOKENS or new == '='))
+            or (new in COMPOUND_ASSIGN_TOKENS and (old in COMPOUND_ASSIGN_TOKENS or old == '='))):
+        return 'ArithmeticOperator'
+    if old in ('+', '-', '~') and new == '':
         return 'UnaryOperator'
-    if new in ('+', '-') and old == '':
+    if new in ('+', '-', '~') and old == '':
         return 'UnaryOperator'
-    if len(old) >= 2 and old[0] in ('+', '-') and old[1:] == new:
+    if len(old) >= 2 and old[0] in ('+', '-', '~') and old[1:] == new:
         return 'UnaryOperator'
-    if len(new) >= 2 and new[0] in ('+', '-') and new[1:] == old:
+    if len(new) >= 2 and new[0] in ('+', '-', '~') and new[1:] == old:
         return 'UnaryOperator'
     if _is_number(old) and _is_number(new):
         return 'NumberLiteral'
-    if (len(old) >= 2 and len(new) >= 2 and old[0] == new[0]
-            and old[0] in ('"', "'") and old.endswith(old[0]) and new.endswith(new[0])):
+    if _is_string_literal_pair(old, new) or _is_mutmut_string_wrap(old, new):
         return 'StringLiteral'
     if old in ('break', 'continue') and new in ('break', 'continue'):
         return 'BreakContinue'
     if old in KEYWORD_LITERALS and new in KEYWORD_LITERALS:
         return 'KeywordLiteral'
+    if new == 'None' and old != '' and old != 'None':
+        return 'KeywordLiteral'
+    if old == 'None' and new in ('""', "''", '0'):
+        return 'KeywordLiteral'
+    if old.isidentifier() and new == old + 'XX':
+        return 'KeywordArgument'
+    if old == 'deepcopy' and new == 'copy':
+        return 'MethodName'
     return None
 
 
 def _classify_heuristics(old, new):
-    """映射表第 11-13 行的启发式（kwarg / decorator / block）；未命中返回 None。"""
+    """映射表启发式（赋值改 None、kwarg / decorator / block）；未命中返回 None。"""
     if old == new:
         return None
+    if re.match(r'^[^=\n]+=\s*None$', new) and '=' in old and not re.match(r'^[^=\n]+=\s*None$', old):
+        return 'KeywordLiteral'
     if (('=' in old and new == '') or ('=' in new and old == '')
             or ('=' in old and '=' in new)):
         return 'KeywordArgument'
@@ -370,14 +408,16 @@ def _classify_heuristics(old, new):
 
 
 def classify_mutation(original, mutated):
-    """归一化 mutationType（§4.2）：整片段与变化核心各过一遍记号级与启发式匹配。"""
+    """归一化 mutationType（§4.2）：先判未剥空白的 XX 字符串包裹，再过记号级与启发式。"""
+    raw_core_old, raw_core_new = _diff_cores(original, mutated)
+    if _is_mutmut_string_wrap(original, mutated) or _is_mutmut_string_wrap(raw_core_old, raw_core_new):
+        return 'StringLiteral'
     old = original.strip()
     new = mutated.strip()
     if old == new:
         return 'Unknown'
-    core_old, core_new = _diff_cores(old, new)
-    core_old = core_old.strip()
-    core_new = core_new.strip()
+    core_old = raw_core_old.strip()
+    core_new = raw_core_new.strip()
     result = _classify_tokens(old, new)
     if result is not None:
         return result
@@ -395,8 +435,21 @@ def classify_mutation(original, mutated):
     return 'Unknown'
 
 
-def build_mutant(file_path, line, column, original, mutated, status, source_path):
-    """构造契约 §2 的 mutant 对象并校验字段约束（id 在排序后统一编号）。"""
+def normalize_native_id(raw_value, source_path):
+    """把 mutmut 原生 ID 归一化为非空无空白字符串；非法值按 CliError 拒绝。"""
+    if isinstance(raw_value, bool):
+        raise CliError('mutmut nativeId must not be a boolean (%s)' % source_path)
+    if isinstance(raw_value, int):
+        return str(raw_value)
+    if isinstance(raw_value, str):
+        if raw_value == '' or any(ch.isspace() for ch in raw_value):
+            raise CliError('mutmut nativeId must be a non-empty non-whitespace string, got %r (%s)' % (raw_value, source_path))
+        return raw_value
+    raise CliError('mutmut nativeId must be an integer or string, got %r (%s)' % (raw_value, source_path))
+
+
+def build_mutant(file_path, line, column, original, mutated, status, source_path, native_id=None):
+    """构造契约 §2 的 mutant 对象并校验字段约束（id 在排序后统一编号，可选保留 nativeId）。"""
     if not isinstance(line, int) or isinstance(line, bool) or line < 1:
         raise CliError('mutant line must be an integer >= 1, got %r for "%s" (%s)' % (line, file_path, source_path))
     if not isinstance(column, int) or isinstance(column, bool) or column < 1:
@@ -412,7 +465,7 @@ def build_mutant(file_path, line, column, original, mutated, status, source_path
     mutation_type = classify_mutation(original, mutated)
     if mutation_type == 'Unknown':
         warn('could not classify mutation %r -> %r at %s:%s, using Unknown' % (original, mutated, file_path, line))
-    return {
+    mutant = {
         'id': None,
         'file': file_path,
         'line': line,
@@ -422,6 +475,9 @@ def build_mutant(file_path, line, column, original, mutated, status, source_path
         'mutated': mutated,
         'status': status
     }
+    if native_id is not None:
+        mutant['nativeId'] = normalize_native_id(native_id, source_path)
+    return mutant
 
 
 def finalize_diff_block(block, source_path):
@@ -554,48 +610,79 @@ def parse_results_entries(text, source_path):
             entries.append({
                 'file': normalize_path(entry.group('path'), source_path),
                 'line': int(entry.group('line')),
-                'status': status
+                'status': status,
+                'native_id': entry.group('native_id')
             })
             saw_summary = True
     return entries, saw_summary, section_counts
 
 
-def mutant_from_block(block, status, source_path):
+def mutant_from_block(block, status, source_path, native_id=None):
     return build_mutant(block['file'], block['line'], block['column'],
-                        block['original'], block['mutated'], status, source_path)
+                        block['original'], block['mutated'], status, source_path, native_id=native_id)
 
 
 def parse_text_capture(text, source_path):
-    """解析 mutmut 文本捕获：条目定状态、diff 块定片段，按 file+line 配对。"""
+    """解析文本捕获：标记块先按 native ID 配对，无标记块才按位置回退。"""
     entries, saw_summary, section_counts = parse_results_entries(text, source_path)
-    blocks = parse_diff_blocks(text, source_path)
-    entry_index = {}
-    for entry in entries:
-        entry_index.setdefault((entry['file'], entry['line']), entry)
+    marked_blocks = parse_diff_blocks(text, source_path, collect_markers=True)
+    by_native_id = {}
+    by_position = {}
+    position_totals = {}
+    for index, entry in enumerate(entries):
+        key = (entry['file'], entry['line'])
+        position_totals[key] = position_totals.get(key, 0) + 1
+        if entry['status'] in EXTRACTED_STATUSES:
+            by_position.setdefault(key, []).append(index)
+        if entry.get('native_id') is not None:
+            by_native_id.setdefault(entry['native_id'], []).append(index)
+
     mutants = []
-    matched_keys = set()
+    matched_entries = set()
     unpaired_blocks = 0
-    for block in blocks:
+    for marker, block in marked_blocks:
         key = (block['file'], block['line'])
-        entry = entry_index.get(key)
-        if entry is None:
+        if marker is not None and entries:
+            candidates = [index for index in by_native_id.get(str(marker), [])
+                          if index not in matched_entries]
+            if not candidates:
+                warn('ignoring show diff marked "# mutant %s": no matching native result entry (%s)'
+                     % (marker, source_path))
+                continue
+            index = candidates.pop(0)
+            entry = entries[index]
+            matched_entries.add(index)
+            if entry['status'] in EXTRACTED_STATUSES:
+                mutants.append(mutant_from_block(block, entry['status'], source_path,
+                                                 native_id=str(marker)))
+            continue
+
+        candidates = [index for index in by_position.get(key, []) if index not in matched_entries]
+        if candidates:
+            index = candidates[0]
+            entry = entries[index]
+            matched_entries.add(index)
+            native_id = entry.get('native_id') if position_totals[key] == 1 else None
+            mutants.append(mutant_from_block(block, entry['status'], source_path, native_id=native_id))
+        elif not entries:
             unpaired_blocks += 1
-            mutants.append(mutant_from_block(block, 'Survived', source_path))
-        elif entry['status'] in EXTRACTED_STATUSES:
-            matched_keys.add(key)
-            mutants.append(mutant_from_block(block, entry['status'], source_path))
-        # 配到 killed/timeout 等条目的 diff 块只参与统计，不进入输出。
-    for entry in entries:
-        if entry['status'] in EXTRACTED_STATUSES and (entry['file'], entry['line']) not in matched_keys:
-            raise CliError('survived mutant %s:%s has no "mutmut show" diff in the capture; '
+            marker_id = str(marker) if marker is not None else None
+            mutants.append(mutant_from_block(block, 'Survived', source_path, native_id=marker_id))
+        else:
+            warn('ignoring unmarked show diff for %s:%s: no unmatched survived/suspicious result entry (%s)'
+                 % (block['file'], block['line'], source_path))
+
+    for index, entry in enumerate(entries):
+        if entry['status'] in EXTRACTED_STATUSES and index not in matched_entries:
+            native = entry.get('native_id')
+            identity = 'native ID %s' % native if native is not None else '%s:%s' % (entry['file'], entry['line'])
+            raise CliError('survived mutant %s has no "mutmut show" diff in the capture; '
                            'include the show output for every survived/suspicious mutant (%s)'
-                           % (entry['file'], entry['line'], source_path))
-    if not entries and not saw_summary and not blocks:
+                           % (identity, source_path))
+    if not entries and not saw_summary and not marked_blocks:
         raise CliError('input does not look like mutmut output: no results sections, '
                        'result entries, or "mutmut show" diffs found (%s)' % source_path)
     if section_counts:
-        # 节标题计数是工具亲口报出的统计（捕获可能只截取了部分条目行），
-        # 比逐行重数条目更可靠，作为分数的权威口径；未配对 diff 块不再加回。
         stats = stats_from_summary_counts(section_counts)
     else:
         stats = count_entry_stats(entries, extra_survived=unpaired_blocks)
@@ -724,11 +811,17 @@ def pair_cache_entries(entries, show_path, source_path):
             by_pos.setdefault((block['file'], block['line']), []).append(block)
     mutants = []
     missing = []
+    position_totals = {}
+    for entry in entries:
+        key = (entry['file'], entry['line'])
+        position_totals[key] = position_totals.get(key, 0) + 1
     for entry in entries:
         block = None
+        matched_by_id = False
         id_queue = by_id.get(entry['cache_id'])
         if id_queue:
             block = id_queue.pop(0)
+            matched_by_id = True
         else:
             pos_queue = by_pos.get((entry['file'], entry['line']))
             if pos_queue:
@@ -742,7 +835,9 @@ def pair_cache_entries(entries, show_path, source_path):
                                                     entry['file'], entry['line'], source_path))
             block['file'] = entry['file']
             block['line'] = entry['line']
-        mutants.append(mutant_from_block(block, entry['status'], source_path))
+        key = (entry['file'], entry['line'])
+        native_id = str(entry['cache_id']) if matched_by_id or position_totals[key] == 1 else None
+        mutants.append(mutant_from_block(block, entry['status'], source_path, native_id=native_id))
     if missing:
         commands = ', '.join('"mutmut show %s"' % item.split()[1] for item in missing)
         raise CliError('survived/suspicious mutants in the cache have no matching diff in the '
@@ -797,18 +892,19 @@ def build_export_candidate(item, status, source_path):
                        % (type(item).__name__, source_path))
     file_path = normalize_path(item.get('file'), source_path)
     line = item.get('line')
+    raw_native = item.get('nativeId') if 'nativeId' in item else item.get('id')
     if 'original' in item or 'mutated' in item:
         column = item.get('column')
         if column is not None and (not isinstance(column, int) or isinstance(column, bool) or column < 1):
             raise CliError('export entry column must be an integer >= 1, got %r for "%s" (%s)' % (column, file_path, source_path))
         return build_mutant(file_path, line, column if column is not None else 1,
-                            item.get('original'), item.get('mutated'), status, source_path)
+                            item.get('original'), item.get('mutated'), status, source_path, native_id=raw_native)
     if 'diff' in item:
         block = extract_entry_diff(item, source_path)
         if block['file'] != file_path:
             warn('export entry file %s disagrees with diff header %s; using the entry file' % (file_path, block['file']))
         return build_mutant(file_path, line if line is not None else block['line'], block['column'],
-                            block['original'], block['mutated'], status, source_path)
+                            block['original'], block['mutated'], status, source_path, native_id=raw_native)
     raise CliError('survived/suspicious export entry for "%s" needs "original"+"mutated" or "diff" fields (%s)'
                    % (file_path, source_path))
 
@@ -866,12 +962,14 @@ def resolve_score(data, stats, has_summary, source_path):
 
 
 def assemble_report(mutants, score):
-    """按契约 §3.5 排序并从 1 起编号 id，组装统一报告（字段顺序与 §2 一致）。"""
+    """按契约 §3.5 排序并从 1 起编号 id，组装统一报告（保留可选 nativeId）。"""
     ordered = sorted(mutants, key=lambda m: (m['file'], m['line'], m['column']))
     sorted_mutants = []
     for index, mutant in enumerate(ordered, 1):
-        sorted_mutants.append({
-            'id': 'mutmut-%d' % index,
+        entry = {'id': 'mutmut-%d' % index}
+        if 'nativeId' in mutant:
+            entry['nativeId'] = mutant['nativeId']
+        entry.update({
             'file': mutant['file'],
             'line': mutant['line'],
             'column': mutant['column'],
@@ -880,6 +978,7 @@ def assemble_report(mutants, score):
             'mutated': mutant['mutated'],
             'status': mutant['status']
         })
+        sorted_mutants.append(entry)
     report = {
         'tool': 'mutmut',
         'timestamp': iso_timestamp_utc(),
@@ -906,7 +1005,7 @@ def print_help():
         'Parse mutmut output (text capture, results-export JSON, or the native',
         '.mutmut-cache SQLite file), keep the mutants with status Survived or',
         'Suspicious, and convert them to the unified mutation report format',
-        '(docs/formats/unified-mutation-report.md, contract v1.1).',
+        '(docs/formats/unified-mutation-report.md, contract v1.2).',
         '',
         'Options:',
         '  --input <path>     Path to the mutmut capture, results-export JSON, or',
@@ -922,8 +1021,9 @@ def print_help():
         '     "Survived (1)" with "<path>.py:<line> - Mutation <n>" entries) followed by',
         '     the `mutmut show` diff blocks for the survived/suspicious mutants',
         '     (unified diff: "--- <path>", "+++ <path>", "@@ ... @@"). Progress lines',
-        '     and other noise are ignored. Every survived/suspicious entry needs a diff',
-        '     block matched by file and line, otherwise parsing fails with exit code 1.',
+        '     and other noise are ignored. Marked blocks match Mutation <n> first;',
+        '     file+line is only the unmarked fallback. Every survived/suspicious entry',
+        '     needs a diff, otherwise parsing fails with exit code 1.',
         '  2. mutmut results-export JSON:',
         '     { "killed": [...], "survived": [...], "timeout": [...], "suspicious": [...],',
         '       "untested": [...], "skipped": [...] }',
@@ -951,10 +1051,13 @@ def print_help():
         'Output:',
         '  Unified report JSON (UTF-8, LF, 2-space indent):',
         '  { tool: "mutmut", timestamp: ISO-8601 UTC, mutants: [...], score: <0-100> }',
-        '  mutant fields: id ("mutmut-<sequence>"), file, line, column, mutationType,',
-        '  original, mutated, status ("Survived" or "Suspicious"). Sorted by file, then',
-        '  line, then column; ids are sequential in that order and are not stable across',
-        '  runs. With --output the JSON goes to the file and stdout carries a summary line.',
+        '  mutant fields: id ("mutmut-<sequence>"), optional nativeId (native mutmut',
+        '  mutant id when present; numeric IDs support `mutmut show`/`apply` only with',
+        '  the originating cache and source revision), file, line,',
+        '  column, mutationType, original, mutated, status ("Survived" or "Suspicious").',
+        '  Sorted by file, then line, then column; ids are sequential in that order',
+        '  and are not stable across runs. With --output the JSON goes to the file',
+        '  and stdout carries a summary line.',
         '',
         'Score semantics:',
         '  An explicit export score (metrics.mutationScore, or top-level',
@@ -975,6 +1078,26 @@ def print_help():
         '     status categories, broken or foreign SQLite caches, inconsistent fragments'
     ]
     write_out('\n'.join(lines) + '\n')
+
+
+def assert_native_id_consumer(report):
+    """带 nativeId 的报告要求同目录 issue 消费者 >=1.1.0，拒绝旧八字段白名单。"""
+    if not any('nativeId' in mutant for mutant in report['mutants']):
+        return
+    consumer = Path(__file__).resolve().with_name('create-mutation-issues.mjs')
+    if not consumer.is_file():
+        return
+    try:
+        head = '\n'.join(consumer.read_text(encoding='utf-8-sig').splitlines()[:30])
+    except OSError as err:
+        raise CliError('failed to read nativeId consumer %s: %s' % (consumer, err))
+    match = re.search(r'@version\s+(\d+)\.(\d+)\.(\d+)', head)
+    if not match:
+        raise CliError('cannot verify nativeId consumer version in %s; upgrade create-mutation-issues.mjs to >=1.1.0' % consumer)
+    version = tuple(int(part) for part in match.groups())
+    if version < (1, 1, 0):
+        raise CliError('nativeId requires create-mutation-issues.mjs >=1.1.0; found %d.%d.%d. '
+                       'Upgrade the consumer before emitting unified report v1.2 native IDs' % version)
 
 
 def main(argv):
@@ -1009,6 +1132,7 @@ def main(argv):
             mutants, stats, has_summary = parse_text_capture(text, args['input'])
             score = resolve_score(None, stats, has_summary, args['input'])
     report = assemble_report(mutants, score)
+    assert_native_id_consumer(report)
     text = json.dumps(report, ensure_ascii=False, indent=2) + '\n'
     if args['output']:
         try:

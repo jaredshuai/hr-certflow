@@ -14,8 +14,8 @@
 #   2. 把lazypack-setup 包 assets/mutation/scripts/ 的工具脚本一并复制到目标项目 scripts/：
 #      - TypeScript：parse-stryker-report.mjs、mutation-baseline.mjs、
 #        create-mutation-issues.mjs；
-#      - Python：parse_mutmut_report.py、mutation-baseline.mjs、
-#        create-mutation-issues.mjs；
+#      - Python：parse_mutmut_report.py、mutmut_nightly.py、
+#        mutation-baseline.mjs、create-mutation-issues.mjs；
 #   3. gh CLI 认证（gh auth login 的持久凭据，或导出 GH_TOKEN）；未认证时
 #      先用 --dry-run 验证链路（零 gh 调用）；
 #   4. 手动跑通后再挂定时：crontab 示例与 systemd service/timer 模板见
@@ -33,29 +33,44 @@
 #   --log-keep DAYS     日志保留天数，到期自动清理（默认 14）
 #   --dry-run           issue 创建走 --dry-run：零 gh 调用，只写
 #                       .mutation-queue/ 队列文件与 body 预览
+#   --test-time-multiplier NUM
+#                       py 透传给 mutmut run --test-time-multiplier（也可设
+#                       MUTMUT_TEST_TIME_MULTIPLIER；绕开 mutmut 2.x 忽略配置
+#                       文件中 test_time_multiplier 的陷阱）
+#   --test-time-base NUM
+#                       py 透传给 mutmut run --test-time-base（也可设
+#                       MUTMUT_TEST_TIME_BASE；绕开 setup.cfg 读作字符串报
+#                       TypeError 的陷阱）
+#   --labels CSV        传给 create-mutation-issues.mjs（逗号分隔，覆盖
+#                       MUTATION_ISSUE_LABELS；默认 mutation,nightly）
+#   --label NAME        追加标签传给 create-mutation-issues.mjs（可重复）
+#   --min-survivors N   文件组最小存活数阈值（传给 create-mutation-issues.mjs，
+#                       覆盖 MUTATION_MIN_SURVIVORS；默认 1）
 #   -h, --help          显示本帮助并退出
 #
 # 流程与前置条件（与 assets/mutation/workflows/ 同一口径）：
 #   步骤 1  运行变异测试   ts: npx stryker run（要求 reporters 含 "json"，
 #                          建议不配 thresholds.break，门槛由 baseline 承担）
-#                          py: mutmut run（固定 2.x；存活/超时/可疑变异体
-#                          的按位或退出码属预期输入；致命错误位退出、越界
-#                          退出码、traceback 信号与 .mutmut-cache 新鲜度校
-#                          验失败在本步裁决为真实失败，陈旧缓存不进入后续
-#                          解析；退出码含义见 run_py_pipeline 步骤 1 注释）
+#                          py: 先清理陈旧 mutmut-results-export.json /
+#                          .mutmut-show-all.txt / unified-mutation-report.json，
+#                          再跑 mutmut run（固定 2.x；存活/超时/可疑变异体
+#                          按位或退出码属预期输入；致命错误位、越界退出码、
+#                          traceback、损坏缓存与缺失完成信号在本步裁决为失败；
+#                          合法全缓存命中重跑不改 mtime 时，经 SQLite 结构校验
+#                          与 "2. Checking mutants" 完成信号放行）
 #   步骤 2  解析存活变异体 ts: parse-stryker-report.mjs 读取
 #                          reports/mutation/mutation.json
 #                          py: 先 mutmut show all 捕获 diff，再由
-#                          parse_mutmut_report.py 读 .mutmut-cache；
-#                          两者的统一报告落项目根 unified-mutation-report.json
+#                          parse_mutmut_report.py 读 .mutmut-cache（输出保留
+#                          可选 nativeId）；两者的统一报告落项目根
+#                          unified-mutation-report.json
 #   步骤 3  baseline 检查  ts: 读原生 Stryker 报告，首次 init、之后 check
-#                          py: 需项目自备 mutmut results-export JSON
-#                          （mutmut-results-export.json；baseline 工具不读
-#                          .mutmut-cache，缺口见
-#                          docs/research/vscode-scheduled-tasks.md §7.1），
-#                          缺文件时跳过并记 WARN，其余环节照常
+#                          py: 经官方 `mutmut result-ids <status>` 自动生成
+#                          mutmut-results-export.json 并必跑首次 init / 常规
+#                          check（与 workflow 模板一致，不跳过、不读旧文件）
 #   步骤 4  创建补测 issue gh CLI；存在 .equivalent-mutants.json 自动豁免
-#                          过滤；与 open 同名 issue 去重
+#                          过滤；--limit 1000 去重 open 同名 issue；支持路由
+#                          标签与 --min-survivors 低噪防重开
 #   首次运行自动 init 基线；.mutation-baseline.json 按契约提交进版本库
 #   （否则每轮重 init，棘轮失效）。
 # =============================================================================
@@ -70,6 +85,11 @@ project_dir=""
 log_dir="${MUTATION_LOG_DIR:-/tmp/nightly-mutation}"
 log_keep_days="14"
 dry_run="false"
+mutmut_time_multiplier="${MUTMUT_TEST_TIME_MULTIPLIER:-}"
+mutmut_time_base="${MUTMUT_TEST_TIME_BASE:-}"
+issue_labels=""
+declare -a extra_labels=()
+min_survivors=""
 LOG_FILE=""
 
 # ----------------------------- 通用函数 -------------------------------------
@@ -82,14 +102,19 @@ usage() {
   scripts/nightly-mutation-runner.sh [选项]
 
 选项：
-  --lang ts|py        变异测试工具链：ts=Stryker，py=mutmut（默认 ts）
-  --project-dir DIR   目标项目根（默认：脚本所在目录的上一级）
-  --log-dir DIR       日志目录（默认 $MUTATION_LOG_DIR 或 /tmp/nightly-mutation）
-  --log-keep DAYS     日志保留天数，到期自动清理（默认 14）
-  --dry-run           issue 创建走 --dry-run（零 gh 调用，只写队列与预览）
-  -h, --help          显示本帮助并退出
+  --lang ts|py                  变异测试工具链：ts=Stryker，py=mutmut（默认 ts）
+  --project-dir DIR             目标项目根（默认：脚本所在目录的上一级）
+  --log-dir DIR                 日志目录（默认 $MUTATION_LOG_DIR 或 /tmp/nightly-mutation）
+  --log-keep DAYS               日志保留天数，到期自动清理（默认 14）
+  --dry-run                     issue 创建走 --dry-run（零 gh 调用，只写队列与预览）
+  --test-time-multiplier NUM    py 透传给 mutmut run（或用 $MUTMUT_TEST_TIME_MULTIPLIER）
+  --test-time-base NUM          py 透传给 mutmut run（或用 $MUTMUT_TEST_TIME_BASE）
+  --labels CSV                  传给 create-mutation-issues.mjs（覆盖 $MUTATION_ISSUE_LABELS）
+  --label NAME                  追加标签传给 create-mutation-issues.mjs（可重复）
+  --min-survivors N             文件组最小存活阈值（覆盖 $MUTATION_MIN_SURVIVORS）
+  -h, --help                    显示本帮助并退出
 
-流程：运行变异测试 -> 解析存活变异体 -> baseline 检查 -> 创建补测 issue。
+流程：运行变异测试 -> 解析存活变异体 -> 导出(py)并 baseline 检查 -> 创建补测 issue。
 任一步失败立即退出，退出码沿用失败工具（baseline 回归=2，用法错误=1）。
 EOF
 }
@@ -158,6 +183,33 @@ while [ $# -gt 0 ]; do
       dry_run="true"
       shift
       ;;
+    --test-time-multiplier)
+      [ $# -ge 2 ] || die "参数 $1 缺少值"
+      mutmut_time_multiplier="$2"
+      shift 2
+      ;;
+    --test-time-base)
+      [ $# -ge 2 ] || die "参数 $1 缺少值"
+      mutmut_time_base="$2"
+      shift 2
+      ;;
+    --labels)
+      [ $# -ge 2 ] || die "参数 $1 缺少值"
+      [ -n "$2" ] || die "--labels 不能为空"
+      issue_labels="$2"
+      shift 2
+      ;;
+    --label)
+      [ $# -ge 2 ] || die "参数 $1 缺少值"
+      [ -n "$2" ] || die "--label 不能为空"
+      extra_labels+=("$2")
+      shift 2
+      ;;
+    --min-survivors)
+      [ $# -ge 2 ] || die "参数 $1 缺少值"
+      min_survivors="$2"
+      shift 2
+      ;;
     --*)
       die "未知参数：$1（--help 查看用法）"
       ;;
@@ -203,6 +255,19 @@ log "INFO" "日志文件：${LOG_FILE}（保留 ${log_keep_days} 天）"
 
 cd "$project_dir"
 
+# 同一项目的本地手动/定时调用共享缓存、报告与队列；原子 mkdir 全程互斥，
+# 防止另一实例清理本轮文件。异常中断留下的锁须确认无运行实例后手动删除。
+LOCK_DIR=".mutation-nightly.lock"
+if ! mkdir "$LOCK_DIR"; then
+  die "已有另一轮夜跑持有 ${LOCK_DIR}；请等待完成，或确认无运行实例后手动删除残留锁"
+fi
+printf '%s\n' "$$" > "${LOCK_DIR}/pid"
+release_lock() {
+  rm -f "${LOCK_DIR}/pid"
+  rmdir "$LOCK_DIR" 2>/dev/null || true
+}
+trap release_lock EXIT
+
 # ----------------------------- 依赖检查 -------------------------------------
 
 require_cmd node "Node.js（解析器、baseline、issue 创建工具都是 Node 程序）"
@@ -247,101 +312,39 @@ run_ts_pipeline() {
   fi
 }
 
-# 把 mutmut 2.x run 的按位或退出码翻译成人读类别文本（供日志与报错引用；
-# 退出码含义见 run_py_pipeline 步骤 1 注释，调用方无须自行拦截越界码）
-mutmut_exit_meaning() {
-  local rc="$1"
-  if [ "$rc" -eq 0 ]; then
-    printf '全部变异体被杀死'
-    return
+resolve_python_bin() {
+  if [ -n "${LAZYPACK_PYTHON:-}" ] && { [ -x "$LAZYPACK_PYTHON" ] || command -v "$LAZYPACK_PYTHON" >/dev/null 2>&1; }; then
+    printf '%s' "$LAZYPACK_PYTHON"
+  elif command -v python3 >/dev/null 2>&1; then
+    printf 'python3'
+  elif command -v python >/dev/null 2>&1; then
+    printf 'python'
+  else
+    die "缺少依赖命令：python3（解析器 parse_mutmut_report.py、缓存检查与导出要求 Python 3.8+）"
   fi
-  if [ "$rc" -ge 16 ]; then
-    printf '越界退出码（超出 mutmut 位标志空间 0-15，多为信号终止 128+n）'
-    return
-  fi
-  local -a parts=()
-  if [ "$((rc & 1))" -ne 0 ]; then parts+=("致命错误"); fi
-  if [ "$((rc & 2))" -ne 0 ]; then parts+=("存活变异体"); fi
-  if [ "$((rc & 4))" -ne 0 ]; then parts+=("超时变异体"); fi
-  if [ "$((rc & 8))" -ne 0 ]; then parts+=("可疑变异体"); fi
-  local IFS='|'
-  printf '%s' "${parts[*]}"
 }
 
 run_py_pipeline() {
   local python_bin
-  require_cmd mutmut "mutmut 2.x（pip install \"mutmut<3\"；3.x 不再写 .mutmut-cache）"
-  if command -v python3 >/dev/null 2>&1; then
-    python_bin="python3"
-  elif command -v python >/dev/null 2>&1; then
-    python_bin="python"
-  else
-    die "缺少依赖命令：python3（解析器 parse_mutmut_report.py 要求 Python 3.8+）"
-  fi
+  require_cmd mutmut "mutmut >=2.5.1,<3（result-ids 与 .mutmut-cache 契约）"
+  python_bin="$(resolve_python_bin)"
+  export PYTHONUTF8=1
 
-  # 步骤 1：全量变异测试。mutmut 2.x 的 run 退出码不是成败两态，而是结果
-  # 类别的按位或（bit-OR）组合（依据 mutmut 2.5.1 源码 run --help 帮助文本
-  # 与 mutmut/__init__.py compute_exit_code 实现；pip install "mutmut<3" 现今
-  # 解析到的即该版）：
-  #   0         全部变异体被杀死
-  #   位 0（1） mutmut 致命错误（中途异常、基线测试没跑干净等）→ 真实失败
-  #   位 1（2） 存在存活变异体（夜跑闭环要处理的输入，属预期结果）
-  #   位 2（4） 存在超时变异体（同样属预期结果类别）
-  #   位 3（8） 存在可疑变异体（测试显著变慢但未超时，同样属预期结果）
-  #   1..15     上述位的任意组合：偶数（位 0 未置）= 本轮正常跑完、结果已
-  #             写入缓存；奇数（位 0 置位）= mutmut 自报致命错误
-  #   >=16      超出 mutmut 退出码空间（信号终止 128+n 等异常终止）
-  # 注意：mutmut 的 click 用法错误（如 paths_to_mutate 缺失）同样退出 2，
-  # 与「存在存活变异体」同码，但该场景本轮不写缓存，由下方新鲜度校验拦截。
-  # 本步就地裁决（比 GitHub Actions 模板的 continue-on-error 更严格：那边的
-  # 兜底是后续导出/解析步骤硬失败）：
-  #   a) 起跑前落标记文件；输出整体捕获到 .mutmut-run-output.txt 备查；
-  #   b) 非零退出且输出含 Python traceback → mutmut 中途崩溃、缓存可能
-  #      残缺，按真实失败退出（沿用 mutmut 退出码）——额外保险，正常情形
-  #      已被致命错误位覆盖，保留以防退出码口径之外的崩溃形态；
-  #   c) 奇数退出码（致命错误位置位）或 >=16 → 真实执行失败，中止（缓存
-  #      即便在场也可能是残缺的部分产物，不进入解析）；
-  #   d) .mutmut-cache 缺失或修改时间不晚于标记 → mutmut 本轮没有写缓存，
-  #      在场的是陈旧数据，拒绝带着陈旧缓存进入解析，按真实执行/配置失败
-  #      退出（沿用 mutmut 退出码）；
-  #   e) 其余情形（退出码 0 或偶数组合）且缓存在场新鲜 → 按预期结果放行，
-  #      非零退出记 WARN 写明退出码类别。
-  # 新鲜度按 mtime 严格晚于标记判定（find -newer），秒级粒度下存在同秒
-  # 边角，真实施行耗时远超 1 秒，不影响真实运行。
-  local mutmut_rc="0"
-  local run_marker="${log_dir}/.mutmut-run-start-$$"
-  : > "$run_marker"
-  log "INFO" "==> 运行变异测试（mutmut run；存活/超时/可疑变异体的非零退出属预期，致命错误位或无新缓存中止）"
-  set +e
-  mutmut run 2>&1 | tee .mutmut-run-output.txt
-  mutmut_rc=$?
-  set -e
-  if [ "$mutmut_rc" -ne 0 ] && grep -q "Traceback (most recent call last)" .mutmut-run-output.txt; then
-    rm -f "$run_marker"
-    die "mutmut run 中途崩溃（退出码 ${mutmut_rc}，输出含 Python traceback，缓存可能残缺）；完整输出：.mutmut-run-output.txt，日志：${LOG_FILE}" "$mutmut_rc"
-  fi
-  if [ "$((mutmut_rc & 1))" -ne 0 ] || [ "$mutmut_rc" -ge 16 ]; then
-    rm -f "$run_marker"
-    die "mutmut run 真实执行失败（退出码 ${mutmut_rc}：$(mutmut_exit_meaning "$mutmut_rc")）——致命错误位（1）置位或超出 mutmut 退出码空间 0-15，不是存活/超时/可疑变异体的预期退出；先修复配置/测试再重跑；输出：.mutmut-run-output.txt，日志：${LOG_FILE}" "$mutmut_rc"
-  fi
-  if [ ! -f .mutmut-cache ] || [ -z "$(find .mutmut-cache -maxdepth 0 -newer "$run_marker")" ]; then
-    rm -f "$run_marker"
-    if [ "$mutmut_rc" -eq 0 ]; then
-      die "mutmut run 退出码 0 但本轮没有写出新的 .mutmut-cache（多为配置问题：paths_to_mutate 未命中源码、runner 起不来等）；输出：.mutmut-run-output.txt，日志：${LOG_FILE}"
-    fi
-    die "mutmut run 失败（退出码 ${mutmut_rc}：$(mutmut_exit_meaning "$mutmut_rc")）且 .mutmut-cache 缺失或陈旧——mutmut 本轮没有写缓存，这不是存活变异体的预期退出（mutmut 的 click 用法错误也以 2 退出，同在此拦截）；先修复配置/测试再重跑；输出：.mutmut-run-output.txt，日志：${LOG_FILE}" "$mutmut_rc"
-  fi
-  rm -f "$run_marker"
-  if [ "$mutmut_rc" -ne 0 ]; then
-    log "WARN" "mutmut run 退出码 ${mutmut_rc}（$(mutmut_exit_meaning "$mutmut_rc")）：.mutmut-cache 已确认为本轮新鲜产物，按存活/超时/可疑变异体的预期输入继续"
-  fi
+  # 共享辅助器统一清理旧产物、检查版本与范围、组装参数并验证本轮完成状态。
+  run_step "运行并校验变异测试（mutmut_nightly.py run）" \
+    env MUTMUT_BIN="$(command -v mutmut)" \
+    MUTMUT_TEST_TIME_MULTIPLIER="$mutmut_time_multiplier" \
+    MUTMUT_TEST_TIME_BASE="$mutmut_time_base" \
+    "$python_bin" scripts/mutmut_nightly.py run
 
-  # 步骤 2：先捕获 mutmut show 全量 diff（缓存不含替换片段，存活条目必须
-  # 配 diff），再把 .mutmut-cache 解析为统一报告（落项目根）
+  # 步骤 2：捕获 mutmut show 全量 diff（缓存不含替换片段）。
   log "INFO" "==> 捕获 mutmut show 全量输出（.mutmut-show-all.txt）"
-  if ! mutmut show all > .mutmut-show-all.txt; then
-    log "ERROR" "mutmut show all 失败（无法为存活变异体配 diff）；日志：${LOG_FILE}"
-    exit 1
+  set +e
+  mutmut show all > .mutmut-show-all.txt
+  local show_rc=$?
+  set -e
+  if [ "$show_rc" -ne 0 ]; then
+    die "mutmut show all 失败（退出码 ${show_rc}，无法为存活变异体配 diff）；日志：${LOG_FILE}" "$show_rc"
   fi
   run_step "解析存活变异体（parse_mutmut_report.py）" \
     "$python_bin" scripts/parse_mutmut_report.py \
@@ -349,23 +352,22 @@ run_py_pipeline() {
     --show .mutmut-show-all.txt \
     --output unified-mutation-report.json
 
-  # 步骤 3：baseline 只涨不跌检查（可选）。baseline 工具不读 .mutmut-cache，
-  # 需项目自备 mutmut results-export JSON；缺文件时跳过并如实记日志。
-  if [ -f mutmut-results-export.json ]; then
-    if [ -f .mutation-baseline.json ]; then
-      run_step "检查 baseline（check；回归=失败）" \
-        node scripts/mutation-baseline.mjs check \
-        --input mutmut-results-export.json \
-        --lang py
-    else
-      run_step "初始化 baseline（首次运行）" \
-        node scripts/mutation-baseline.mjs init \
-        --input mutmut-results-export.json \
-        --lang py
-      log "WARN" "已生成 .mutation-baseline.json，请提交进版本库（否则每轮重 init，棘轮失效）"
-    fi
+  run_step "导出 mutmut 结果（mutmut-results-export.json）" \
+    env MUTMUT_BIN="$(command -v mutmut)" \
+    "$python_bin" scripts/mutmut_nightly.py export
+
+  # 步骤 3：baseline 只涨不跌检查（与 workflow 模板一致，每轮必跑不跳过）
+  if [ -f .mutation-baseline.json ]; then
+    run_step "检查 baseline（check；回归=失败）" \
+      node scripts/mutation-baseline.mjs check \
+      --input mutmut-results-export.json \
+      --lang py
   else
-    log "WARN" "跳过 baseline 步骤：未找到 mutmut-results-export.json（baseline 工具不读 .mutmut-cache，见 docs/research/vscode-scheduled-tasks.md §7.1）"
+    run_step "初始化 baseline（首次运行）" \
+      node scripts/mutation-baseline.mjs init \
+      --input mutmut-results-export.json \
+      --lang py
+    log "WARN" "已生成 .mutation-baseline.json，请提交进版本库（否则每轮重 init，棘轮失效）"
   fi
 }
 
@@ -376,6 +378,18 @@ run_issue_creation() {
   issue_cmd=(node scripts/create-mutation-issues.mjs --input unified-mutation-report.json)
   if [ -f .equivalent-mutants.json ]; then
     issue_cmd+=(--exemptions .equivalent-mutants.json)
+  fi
+  if [ -n "$issue_labels" ]; then
+    issue_cmd+=(--labels "$issue_labels")
+  fi
+  if [ "${#extra_labels[@]}" -gt 0 ]; then
+    local lbl
+    for lbl in "${extra_labels[@]}"; do
+      issue_cmd+=(--label "$lbl")
+    done
+  fi
+  if [ -n "$min_survivors" ]; then
+    issue_cmd+=(--min-survivors "$min_survivors")
   fi
   if [ "$dry_run" = "true" ]; then
     issue_cmd+=(--dry-run)

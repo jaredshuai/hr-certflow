@@ -10,14 +10,14 @@
 #     手动触发时勾选 create_issues 才真正建 issue；定时事件由
 #     SCHEDULE_CREATES_ISSUES 决定（当前 true = 实建）；
 #   - 安装走 uv（backend 的 mutation extra + uv.lock），不引入 pip 安装路径；
-#   - mutmut run 的退出码在本步裁决：致命错误位（奇数）或越界码直接失败，
-#     不带着残缺缓存进入解析（与配方 scripts/nightly-mutation-runner.sh 同一口径）。
+#   - 本地和 Actions 共用 scripts/mutmut_nightly.py 校验完成信号、缓存范围与
+#     退出码，与配方 scripts/nightly-mutation-runner.sh 同一口径。
 #
 # 试点范围由仓库根 setup.cfg [mutmut] 与 pytest-mutation.ini 定义（首轮 2 个
 # 核心文件，见文件头注释；实测数据与踩坑见 docs/mutation-testing.md）。
 # 完整的夜跑闭环：
 #   实跑 mutmut -> 导出结果计数 -> 解析存活变异体 -> 基线只涨不跌 -> 补测 issue
-# 工具脚本（scripts/ 下 5 个）由配方逐字分发，版本标记见各文件头 @version 1.0.0。
+# 工具脚本（scripts/ 下 6 个）由配方逐字分发，版本标记见各文件头 @version 1.1.0。
 # =============================================================================
 
 name: Nightly mutation tests (Python)
@@ -68,63 +68,32 @@ jobs:
       - name: Install backend (dev + mutation extras)
         run: uv sync --project backend --extra dev --extra mutation --locked --python 3.12
 
-      # mutmut 2.x 的退出码是结果类别的按位或：
-      #   0 全部杀死；2 有存活；4 有超时；8 有可疑；1 致命错误。
-      # 偶数退出码（存在存活/超时/可疑）是夜跑要处理的预期输入，不让本步失败；
-      # 奇数（致命错误位）或 >=16（越界，多为信号终止）才是真实失败。
-      # mutmut 会就地改写被测源文件再还原，所以必须在干净的工作区里串行运行。
+      # mutmut 2.x 的退出码是结果类别的按位或：0 全部杀死；2 有存活；4 有超时；
+      # 8 有可疑；1 致命错误。偶数退出码（存在存活/超时/可疑）是夜跑要处理的
+      # 预期输入。共享辅助器 mutmut_nightly.py 统一裁决：致命错误位、越界码、
+      # 中途 traceback、缺失完成信号、损坏缓存与范围不符都在本步判失败；
+      # 合法全缓存命中重跑（mutmut 不重写 .mutmut-cache）经 SQLite 结构校验
+      # 与 "2. Checking mutants" 完成信号放行，不再误报退出码 2。
       - name: Run mutation tests (mutmut 2.x)
-        run: |
-          set +e
-          uv run --no-sync --project backend --extra dev --extra mutation mutmut run 2>&1 | tee .mutmut-run-output.txt
-          rc=${PIPESTATUS[0]}
-          set -e
-          echo "mutmut exit code: ${rc}"
-          if grep -q "Traceback (most recent call last)" .mutmut-run-output.txt; then
-            echo "::error::mutmut run 中途崩溃（输出含 Python traceback），缓存可能残缺"
-            [ "${rc}" -ne 0 ] || rc=1
-            exit "${rc}"
-          fi
-          if [ "$((rc & 1))" -ne 0 ] || [ "${rc}" -ge 16 ]; then
-            echo "::error::mutmut run 真实执行失败（退出码 ${rc}）"
-            exit "${rc}"
-          fi
-          if [ ! -f .mutmut-cache ]; then
-            echo "::error::mutmut run 没有写出 .mutmut-cache（多为 setup.cfg 的 paths_to_mutate 未命中）"
-            exit 1
-          fi
+        env:
+          MUTMUT_TEST_TIME_MULTIPLIER: ${{ vars.MUTMUT_TEST_TIME_MULTIPLIER }}
+          MUTMUT_TEST_TIME_BASE: ${{ vars.MUTMUT_TEST_TIME_BASE }}
+        run: uv run --no-sync --project backend python scripts/mutmut_nightly.py run
 
       # 基线工具不读 .mutmut-cache，需要六类状态的 id 清单。
-      # 用官方 `mutmut result-ids <status>` 逐类取 id，组装成基线工具认的导出形态
-      # （各类别为字符串数组；空类输出空行，split 后自然得到空数组）。
-      # 该步不做容忍：缓存缺失或 result-ids 失败时直接失败，不静默跳过基线检查。
+      # 官方 `mutmut result-ids <status>` 逐类取 id，由共享辅助器组装成基线工具
+      # 认的导出形态（各类别为字符串数组）。该步不做容忍：缓存缺失、result-ids
+      # 失败或完成信号不符时直接失败，不静默跳过基线检查。
       - name: Export mutmut results JSON (baseline input)
-        run: |
-          uv run --no-sync --project backend --extra dev --extra mutation python - <<'PY'
-          import json
-          import subprocess
-          import sys
-
-          statuses = ("killed", "timeout", "survived", "suspicious", "skipped", "untested")
-          export = {}
-          for status in statuses:
-              proc = subprocess.run(["mutmut", "result-ids", status], capture_output=True, text=True)
-              if proc.returncode != 0:
-                  sys.exit(f"mutmut result-ids {status} failed: {proc.stderr.strip()}")
-              export[status] = proc.stdout.split()
-          with open("mutmut-results-export.json", "w", encoding="utf-8") as f:
-              json.dump(export, f, indent=2)
-              f.write("\n")
-          print({status: len(ids) for status, ids in export.items()})
-          PY
+        run: uv run --no-sync --project backend python scripts/mutmut_nightly.py export
 
       # 缓存只存状态与坐标，不存替换片段；存活/可疑变异体要配 `mutmut show all`
       # 的 diff 才能写出 original/mutated，所以先落盘 show 输出再经 --show 传入解析器。
       # 两份产物都落项目根（解析器 --output 不创建父目录）。
       - name: Parse surviving mutants into unified report
         run: |
-          uv run --no-sync --project backend --extra dev --extra mutation mutmut show all > .mutmut-show-all.txt
-          uv run --no-sync --project backend --extra dev --extra mutation python scripts/parse_mutmut_report.py --input .mutmut-cache --show .mutmut-show-all.txt --output unified-mutation-report.json
+          uv run --no-sync --project backend mutmut show all > .mutmut-show-all.txt
+          uv run --no-sync --project backend python scripts/parse_mutmut_report.py --input .mutmut-cache --show .mutmut-show-all.txt --output unified-mutation-report.json
 
       # 首次运行（仓库里还没有基线文件）：把本轮分数冻结为基线，跑完后提交
       # .mutation-baseline.json。之后每轮做只涨不跌检查：回归时退出码 2，
@@ -141,11 +110,15 @@ jobs:
       #   - gh CLI 从 GH_TOKEN 读凭据，用仓库自带的 GITHUB_TOKEN，无需额外 secret；
       #   - 实建模式与 open 状态的同名 issue 去重，重复夜跑只跳过不重复建；
       #   - 存在 .equivalent-mutants.json 时自动应用等价变异体豁免；
+      #   - 可通过仓库变量 MUTATION_ISSUE_LABELS（自定义/路由标签）与
+      #     MUTATION_MIN_SURVIVORS（最小可行动存活体阈值，默认 1）控噪；
       #   - 模式（见步骤内 SCHEDULE_CREATES_ISSUES）：定时事件实建 issue；
       #     手动触发只有勾选 create_issues 才实建，否则 --dry-run（不调用 gh，
       #     只写队列文件与 body 预览）。
       - name: Create per-file mutation issues
         env:
+          MUTATION_ISSUE_LABELS: ${{ vars.MUTATION_ISSUE_LABELS }}
+          MUTATION_MIN_SURVIVORS: ${{ vars.MUTATION_MIN_SURVIVORS }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           # 手动触发：勾选 create_issues 才实建。定时事件没有 inputs，
@@ -184,4 +157,5 @@ jobs:
             unified-mutation-report.json
             .mutation-queue/
           if-no-files-found: warn
+          include-hidden-files: true
           retention-days: 30
