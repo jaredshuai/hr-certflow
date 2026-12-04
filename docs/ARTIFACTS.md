@@ -58,3 +58,20 @@
 | `.agents/skills/verify-hr-certflow/` | 验证与观察 | `current` | 执行者与审查者 / 路由、测试或验证入口变化时 | 项目本地验证技能（Launch / Doctor / Drive / Evidence / Cleanup / Helpers）；仅使用合成数据 |
 | `ai-workflows/README.md` | 规则与术语 | `current` | 维护者 / 工作流定义落盘规则变化时 | Dify 工作流定义的存放规则；目录下尚无工作流定义 |
 | `backend/vendor/` | 来源材料 | `reference` | 维护者 / 上游 SDK 版本升级时 | `jxccs-access` 与 `authorization-client-python` 的 vendor 快照；来源 commit 见各目录 `VENDOR-SOURCE.txt`，不就地修改 |
+| `.agents/playbooks/NOTICE.md` | 来源材料 | `reference` | 维护者 / 上游 playbook 版本或许可变化时 | `execution-playbooks` 配方随包第三方来源与 MIT 许可声明，固定上游版本留痕 |
+| `.agents/playbooks/autonomous-run.md` | 现状与使用说明 | `current` | 执行者 / 需要受控自主执行旅程时 | 按需自主执行 Playbook；仅显式点名加载，不授予自动合并权限 |
+| `.agents/playbooks/babysit.md` | 现状与使用说明 | `current` | 执行者 / 需要持续观察交付状态时 | 按需交付观察 Playbook；保留 check 与 threads-only 边界 |
+| `.agents/playbooks/bug-fix.md` | 现状与使用说明 | `current` | 执行者 / 缺陷修复票启动时 | 按需缺陷修复执行流程 |
+| `.agents/playbooks/feature.md` | 现状与使用说明 | `current` | 执行者 / 功能票启动时 | 按需功能实现执行流程 |
+| `.agents/playbooks/investigation.md` | 现状与使用说明 | `current` | 调查者 / 执行前需要事实调查时 | 按需调查与证据收集流程 |
+| `.agents/playbooks/multi-phase-plan.md` | 现状与使用说明 | `current` | 规划者与执行者 / 多阶段票据执行时 | 按需多阶段计划与阶段门禁流程 |
+| `.agents/playbooks/opening-a-pr.md` | 现状与使用说明 | `current` | 执行者 / 需要创建交付 PR 时 | 按需 PR 开启与证据整理流程；不含自动合并 |
+| `.agents/playbooks/pause-safely.md` | 现状与使用说明 | `current` | 执行者 / 需要安全暂停或交接时 | 按需安全暂停与可恢复交接流程 |
+| `.agents/playbooks/refactoring.md` | 现状与使用说明 | `current` | 执行者 / 重构票启动时 | 按需重构执行流程 |
+| `.agents/playbooks/session-pickup.md` | 现状与使用说明 | `current` | 执行者 / 恢复中断会话时 | 按需会话恢复与状态核对流程 |
+| `docs/agents/execution-principles.md` | 规则与术语 | `current` | 执行者与审查者 / 执行原则或证据边界变化时 | 24 条工程行为原则短索引与按需叶正文 |
+| `docs/agents/subagent-contract.md` | 规则与术语 | `current` | 执行者 / 子代理派工边界变化时 | 子代理输入、输出、权限与交接契约 |
+| `docs/agents/engine-tool-map.md` | 规则与术语 | `current` | 维护者 / 宿主引擎或工具映射变化时 | 执行引擎等价原语与工具映射 |
+| `.agents/skills/verify-app-template/SKILL.md` | 验证与观察 | `current` | 执行者与审查者 / 项目验证技能生成模板变化时 | 显式调用的验证技能模板，带 `disable-model-invocation: true` 保护 |
+| `.agents/skills/verify-app-template/features/README.md` | 验证与观察 | `current` | 执行者与审查者 / 验证旅程模板变化时 | 验证技能旅程目录入口与编写约定 |
+| `scripts/check_playbooks.mjs` | 验证与观察 | `current` | 执行者与审查者 / Playbook 静态规则变化时 | Node 标准库静态校验器；校验 frontmatter、extends、链接、原则叶与越界指令 |

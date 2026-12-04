@@ -42,6 +42,7 @@ unified-mutation-report.json
 # .agents/ holds local agent state, except project-local skills which are shared on purpose.
 .agents/*
 !.agents/skills/
+!.agents/playbooks/
 .ace-tool/
 .claude/
 .cline/
