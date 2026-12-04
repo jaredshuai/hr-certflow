@@ -1,4 +1,4 @@
-<!-- lazypack:start block=agent-roles src=DECISIONS.md@0.7.0 gen=cee4751c0d95793d input=138ed50eca62cedc fp=3ced9068da811018 -->
+<!-- lazypack:start block=agent-roles src=DECISIONS.md@0.7.0 gen=cee4751c0d95793d input=138ed50eca62cedc fp=e0f6a31aa8062cef -->
 # 角色与 Skill 映射表 (docs/agents/roles.md)
 
 > 派生自 lazypack-discipline 固定层 DECISIONS.md@0.7.0（依据 lazypack-setup 内置快照编译，来源内容标识: 6f537b1ef390cbbfa9cea245fc615cb5f727fe2b；离线事实源查阅 lazypack-setup/references/DECISIONS.md）§3。
@@ -27,7 +27,7 @@
 |---|---|---|
 | **规划者** | `grill-with-docs` → `to-spec` → `to-tickets` | 技能目录存在于本机 `~/.agents/skills`，但装配会话的技能清单未加载，未实测调用 [未验证] |
 | **调查者** | `/understand-codebase`、`/research` | 两个 skill 已在装配会话技能清单中（已安装）；其依赖的 codegraph / codebase-memory / fast-context MCP 未在该会话加载，本 checkout 无 `.codegraph/` 索引目录，未实测调用 [部分依赖未验证/图谱未建] |
-| **执行者** | `implement`（内部配合 `tdd`）；交付前跑项目本地 `verify-hr-certflow` | `implement` 未加载、`tdd` 已安装，二者均未实测调用 [未验证]；`verify-hr-certflow` 的 Doctor 与 Drive 在引入它的 PR 中实跑通过 [已就绪] |
+| **执行者** | `implement`（内部配合 `tdd`）；交付前跑项目本地 `verify-hr-certflow`；按需读取匹配的 `.agents/playbooks/<name>.md` 及其 `extends` 父链，并按 `docs/agents/execution-principles.md` 锚点加载原则叶 | `implement` 未加载、`tdd` 已安装，二者均未实测调用 [未验证]；`verify-hr-certflow` 的 Doctor 与 Drive 在引入它的 PR 中实跑通过 [已就绪]；Playbook 资产已装配，静态校验与本票按需验证均已实跑通过 |
 | **审查者** | `code-review` | `code-review` 已安装，未实测调用；门禁复跑依赖本地 hook 是否启用 [未验证] |
 | **书记员** | `retro` 文档部分 | `retro` 未在装配会话加载（本机仅 zcode 技能目录有定义），按条文人工执行 [人工执行] |
 | **清道夫** | 暂无专用 skill，依据 DECISIONS §4.1 执行 | 暂无专用 skill，规则/人工执行 (发版前事件驱动调用) [人工执行] |

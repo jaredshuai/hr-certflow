@@ -1,6 +1,7 @@
 ---
 name: verify-hr-certflow
 description: Verify hr-certflow (FastAPI + Ant Design Pro/Umi Max) the way a user or operator does — launch, doctor, drive, evidence, cleanup. Use to accept a change before a PR or when the app looks off. Synthetic data only; never touches real databases, PII, credentials or internal hosts; no Docker.
+disable-model-invocation: true
 ---
 
 # verify-hr-certflow
