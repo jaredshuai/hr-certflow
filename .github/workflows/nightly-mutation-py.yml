@@ -4,11 +4,10 @@
 # 由 lazypack-discipline `mutation-testing` 配方的
 # skills/lazypack-setup/assets/mutation/workflows/nightly-mutation-py.yml 适配而来。
 # 与配方模板的差异（均为适配本仓基线，见 docs/engineering-baseline.md）：
-#   - 触发面：workflow_dispatch 手动触发 + 每日定时（03:00 北京时间，cron 按
-#     UTC 写作 19:00）；定时事件实建按文件分组的补测 issue；
+#   - 触发面：仅保留 workflow_dispatch 手动触发（定时夜跑已迁出 GitHub Actions
+#     至公司多机弹性常驻池）；
 #   - 补测 issue 默认只做 --dry-run 预览（零 gh 调用，只产出 .mutation-queue/），
-#     手动触发时勾选 create_issues 才真正建 issue；定时事件由
-#     SCHEDULE_CREATES_ISSUES 决定（当前 true = 实建）；
+#     手动触发时勾选 create_issues 才真正建 issue；
 #   - 安装走 uv（backend 的 mutation extra + uv.lock），不引入 pip 安装路径；
 #   - 本地和 Actions 共用 scripts/mutmut_nightly.py 校验完成信号、缓存范围与
 #     退出码，与配方 scripts/nightly-mutation-runner.sh 同一口径。
@@ -17,7 +16,7 @@
 # 核心文件，见文件头注释；实测数据与踩坑见 docs/mutation-testing.md）。
 # 完整的夜跑闭环：
 #   实跑 mutmut -> 导出结果计数 -> 解析存活变异体 -> 基线只涨不跌 -> 补测 issue
-# 工具脚本（scripts/ 下 6 个）由配方逐字分发，版本标记见各文件头 @version 1.1.0。
+# 工具脚本（scripts/ 下 6 个）由配方逐字分发，版本标记见各文件头 @version 1.2.0。
 # =============================================================================
 
 name: Nightly mutation tests (Python)
@@ -30,11 +29,6 @@ on:
         type: boolean
         required: false
         default: false
-  # GitHub Actions 的 cron 按 UTC：19:00 UTC = 北京时间 03:00。
-  # 定时事件没有 inputs，是否实建补测 issue 由下面「Create per-file mutation issues」
-  # 步骤里的 SCHEDULE_CREATES_ISSUES 决定（当前 true = 实建；同名 open issue 自动去重）。
-  schedule:
-    - cron: "0 19 * * *"
 
 permissions:
   contents: read
@@ -112,25 +106,19 @@ jobs:
       #   - 存在 .equivalent-mutants.json 时自动应用等价变异体豁免；
       #   - 可通过仓库变量 MUTATION_ISSUE_LABELS（自定义/路由标签）与
       #     MUTATION_MIN_SURVIVORS（最小可行动存活体阈值，默认 1）控噪；
-      #   - 模式（见步骤内 SCHEDULE_CREATES_ISSUES）：定时事件实建 issue；
-      #     手动触发只有勾选 create_issues 才实建，否则 --dry-run（不调用 gh，
-      #     只写队列文件与 body 预览）。
+      #   - 模式：手动触发默认 --dry-run（不调用 gh，只写队列文件与 body 预览），
+      #     勾选 create_issues 才真正建 issue。
       - name: Create per-file mutation issues
         env:
+          CREATE_ISSUES_INPUT: ${{ inputs.create_issues }}
           MUTATION_ISSUE_LABELS: ${{ vars.MUTATION_ISSUE_LABELS }}
           MUTATION_MIN_SURVIVORS: ${{ vars.MUTATION_MIN_SURVIVORS }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          # 手动触发：勾选 create_issues 才实建。定时事件没有 inputs，
-          # 由 SCHEDULE_CREATES_ISSUES 决定是否实建（当前 true = 实建；
-          # 与 open 状态的同名 issue 去重，重复夜跑只跳过不重复建）。
-          SCHEDULE_CREATES_ISSUES="true"
+          # 手动触发：默认 --dry-run，勾选 create_issues 才实建（与 open 状态的
+          # 同名 issue 去重，重复运行只跳过不重复建）。
           mode="dry-run"
-          if [ "${{ github.event_name }}" = "schedule" ]; then
-            if [ "${SCHEDULE_CREATES_ISSUES}" = "true" ]; then
-              mode="create"
-            fi
-          elif [ "${{ inputs.create_issues }}" = "true" ]; then
+          if [ "$CREATE_ISSUES_INPUT" = "true" ]; then
             mode="create"
           fi
           args=(--input unified-mutation-report.json --output .mutation-queue/manifest.json)
