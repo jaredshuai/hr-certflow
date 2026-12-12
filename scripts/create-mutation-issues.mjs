@@ -1,9 +1,9 @@
 /**
  * scripts/create-mutation-issues.mjs
- * @version 1.1.0
+ * @version 1.2.0
  *
  * 补测 issue 创建脚本（夜跑闭环 M2）：读取统一变异体报告
- * （docs/formats/unified-mutation-report.md，契约 v1.2），按消费者约定
+ * （docs/formats/unified-mutation-report.md，契约 v1.3），按消费者约定
  * 过滤 status === 'Survived'，应用 .equivalent-mutants.json 豁免
  * （docs/formats/equivalent-mutants.md，file+line+mutationType 三元组匹配；
  * 未显式传 --exemptions 时若 cwd 存在 .equivalent-mutants.json 自动加载，
@@ -66,7 +66,7 @@ const REPORT_TOP_KEYS = new Set(['tool', 'timestamp', 'mutants', 'score']);
 const MUTANT_REQUIRED_KEYS = ['id', 'file', 'line', 'column', 'mutationType', 'original', 'mutated', 'status'];
 const MUTANT_ALLOWED_KEYS = [...MUTANT_REQUIRED_KEYS, 'nativeId'];
 
-/** mutationType 闭合枚举（契约 §4，25 值）。 */
+/** mutationType 闭合枚举（契约 §4，26 值）。 */
 const MUTATION_TYPES = new Set([
   'ArithmeticOperator',
   'ArrayDeclaration',
@@ -92,6 +92,7 @@ const MUTATION_TYPES = new Set([
   'DecoratorRemoval',
   'KeywordArgument',
   'KeywordLiteral',
+  'StatementDeletion',
   'Unknown'
 ]);
 
@@ -483,8 +484,8 @@ function validateReport(data, filePath) {
     if (!isNonEmptyString(mutant.original)) {
       fail(`${label}.original must be a non-empty string`);
     }
-    if (!isNonEmptyString(mutant.mutated)) {
-      fail(`${label}.mutated must be a non-empty string`);
+    if (typeof mutant.mutated !== 'string') {
+      fail(`${label}.mutated must be a string`);
     }
     if (mutant.mutated === mutant.original) {
       fail(`${label}.mutated must differ from original`);
@@ -518,8 +519,8 @@ function validateExemptions(data, filePath) {
   if (!('version' in data)) {
     fail('missing required top-level field "version"');
   }
-  if (data.version !== '1.0') {
-    fail(`unsupported version ${JSON.stringify(data.version)} (only "1.0" is supported)`);
+  if (data.version !== '1.0' && data.version !== '1.1') {
+    fail(`unsupported version ${JSON.stringify(data.version)} (only "1.0" and "1.1" are supported)`);
   }
   if (!('exemptions' in data)) {
     fail('missing required top-level field "exemptions"');

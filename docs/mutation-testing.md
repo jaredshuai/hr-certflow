@@ -7,11 +7,11 @@
 - **不进 pre-commit，不进 PR 门禁**：首轮试点单次实跑约 4.5 分钟，按夜跑节奏用。
 - **工具**：mutmut 2.5.1（`mutmut<3`；3.x 不再写 `.mutmut-cache`，配方链路读不到）。
 - **来源**：[lazypack-discipline](https://github.com/jaredshuai/lazypack-discipline) 的
-  `mutation-testing` 配方（recipe v1.1.0）。`scripts/` 下 6 个工具脚本由配方**逐字分发**
-  （5 个核心脚本文件头带 `@version 1.1.0`，加 1 个 Bash runner），升级方式见文末。
-  上游 [PR #144](https://github.com/jaredshuai/lazypack-discipline/pull/144) 把 mutmut 2.x
-  夜跑链路的缓存校验与结果导出提取到共享辅助器 `scripts/mutmut_nightly.py`，
-  并重写了解析器与建单脚本。格式契约与运营手册：
+  `mutation-testing` 配方（recipe v1.2.0，上游 `f1248d1`）。`scripts/` 下 6 个工具脚本由配方**逐字分发**
+  （5 个核心脚本文件头带 `@version 1.2.0`，加 1 个 Bash runner），升级方式见文末。
+  v1.2.0（上游 [PR #155](https://github.com/jaredshuai/lazypack-discipline/pull/155)）新增
+  `mutmut_nightly.py run-tests` 进程内 pytest 退出码归一、允许解析纯删除 diff，并补齐 `not`
+  移除分类（统一报告契约 v1.3）。格式契约与运营手册：
   [运营手册](https://github.com/jaredshuai/lazypack-discipline/blob/main/docs/quality-gates/mutation-testing.md)、
   [夜跑闭环](https://github.com/jaredshuai/lazypack-discipline/blob/main/docs/quality-gates/nightly-mutation-loop.md)。
 
@@ -48,11 +48,11 @@
 | `backend/pyproject.toml` 的 `mutation` extra | 声明 `mutmut<3`。`uv sync --extra dev` 不安装，不影响 CI 与镜像构建。 |
 | `scripts/mutation-baseline.mjs` | 基线 init / check / update（棘轮只涨不跌）。配方分发。 |
 | `scripts/parse-stryker-report.mjs` | Stryker 报告解析器。配方分发，本仓暂未用到（前端无 Stryker runner）。 |
-| `scripts/parse_mutmut_report.py` | `.mutmut-cache` + `mutmut show all` → 统一变异体报告（契约 v1.2，输出保留 mutmut 原生 `nativeId`）。配方分发。 |
-| `scripts/mutmut_nightly.py` | 本地 runner 与 Actions 共用的 mutmut 版本检查、超时参数、缓存完成/范围校验与六类结果导出。配方分发。 |
+| `scripts/parse_mutmut_report.py` | `.mutmut-cache` + `mutmut show all` → 统一变异体报告（契约 v1.3，输出保留 mutmut 原生 `nativeId`）。配方分发。 |
+| `scripts/mutmut_nightly.py` | 本地 runner 与 Actions 共用的 mutmut 版本检查、超时参数、缓存完成/范围校验、六类结果导出与进程内 `run-tests` 退出码归一。配方分发。 |
 | `scripts/create-mutation-issues.mjs` | 统一报告 → 按文件分组的补测 issue + `.mutation-queue/` 队列文件。配方分发。 |
 | `scripts/nightly-mutation-runner.sh` | 本地一条龙包装脚本（cron / systemd 触发面）。配方分发。 |
-| `.github/workflows/nightly-mutation-py.yml` | GitHub Actions 夜跑闭环，手动触发 + 每日 03:00（北京时间）定时；定时自动建按文件分组的补测 issue（同名 open issue 去重）。 |
+| `.github/workflows/nightly-mutation-py.yml` | GitHub Actions 变异测试入口，仅保留手动 `workflow_dispatch`（默认 `--dry-run` 预览，勾选 `create_issues` 才实建补测 issue）；定时夜跑已迁出至公司多机弹性常驻池。 |
 | `docs/setup/mutation-testing.{service,timer}`、`docs/setup/crontab.example` | 本地定时模板，默认不启用。 |
 | `.mutation-baseline.json` | 变异分数基线，**提交进版本库**（棘轮依赖它）。 |
 | `.equivalent-mutants.json` | 可选，等价变异体豁免清单，评审后提交。 |
@@ -129,17 +129,14 @@ create-mutation-issues.mjs         （按文件分组：GitHub issue + .mutation
 
 ## 启用夜跑
 
-### GitHub Actions
+### GitHub Actions（仅手动触发）
 
-`.github/workflows/nightly-mutation-py.yml` 在 Actions 页面可手动触发
-（`workflow_dispatch`），并已开启每日定时：`cron: "0 19 * * *"`（UTC，
-即北京时间次日 03:00）。
+定时夜跑已迁出 GitHub Actions 至公司多机弹性常驻池，`.github/workflows/nightly-mutation-py.yml`
+已移除 `schedule` 触发器，仅保留 Actions 页面手动触发（`workflow_dispatch`）作为按需复跑与排障入口：
 
-- 定时事件自动建**按文件分组**的补测 issue（`SCHEDULE_CREATES_ISSUES=true`）：
-  与 open 状态的同名 issue 去重，重复夜跑只跳过不重复建；凭据用仓库自带的
-  `GITHUB_TOKEN`，无需额外 secret。设为 `false` 可退回零 gh 调用的 `--dry-run`。
-- 手动触发默认 `--dry-run`（只上传 `.mutation-queue/` 预览与报告产物），勾选
-  `create_issues` 才真正建 issue。
+- 手动触发默认 `--dry-run`（零 `gh` 调用，只上传 `.mutation-queue/` 预览与报告产物）。
+- 勾选 `create_issues` 才真正建**按文件分组**的补测 issue：与 open 状态的同名 issue 去重，
+  凭据用仓库自带的 `GITHUB_TOKEN`，无需额外 secret。
 
 ### 本机 cron / systemd
 
@@ -315,9 +312,9 @@ mutmut 2.5.1：
 本仓自 v1.1.0 起不再有本地脚本补丁：旧版唯一的本地改动（`create-mutation-issues.mjs`
 给 `gh issue list` 加 `--limit 1000`）已被上游吸收（上游 `GH_LIST_LIMIT = '1000'`），
 其余旧版缺口（缓存新鲜度误判、py 链路不导出结果、解析器大量 `Unknown`、无原生
-id、标签写死）也均在上游 PR #144 内解决。升级后只需保留本仓的运营差异：
-夜跑时间（北京时间 03:00 / UTC 19:00）、安装路径（uv + backend 虚拟环境）、
-建单策略（定时实建 + 手动默认 `--dry-run`）与试点范围。
+id、标签写死）也均在上游 PR #144 内解决，当前已同步至配方 v1.2.0（上游 `f1248d1`）。
+升级后只需保留本仓的运营差异：Actions 仅保留手动 `workflow_dispatch`（定时夜跑由公司多机弹性常驻池调度）、
+安装路径（uv + backend 虚拟环境）、手动触发默认 `--dry-run`（勾选 `create_issues` 才实建）与试点范围。
 
 升级后校验清单：
 
