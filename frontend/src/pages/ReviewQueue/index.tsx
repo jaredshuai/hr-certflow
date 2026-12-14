@@ -1,7 +1,6 @@
 import {
   ModalForm,
   PageContainer,
-  ProFormText,
   ProFormTextArea,
   ProCard,
   ProTable,
@@ -27,7 +26,7 @@ import type {
   ReviewTask,
   ReviewTaskTrace,
 } from '@/types/domain';
-import { apiErrorMessage, isReviewStaleActionError, reviewStaleActionMessage } from '@/utils/apiErrors';
+import { apiErrorMessage, isAuthError, isReviewStaleActionError, reviewStaleActionMessage } from '@/utils/apiErrors';
 import {
   auditActionLabel,
   auditResourceTypeLabel,
@@ -42,7 +41,6 @@ import { message } from '@/utils/messageApi';
 import { getResource, listResource, postResource } from '@/services/api';
 
 interface RejectFormValues {
-  reviewed_by?: string;
   notes?: string;
 }
 
@@ -134,7 +132,6 @@ export default function ReviewQueuePage() {
   const [currentReview, setCurrentReview] = useState<ReviewTask>();
   const [certificateForms, setCertificateForms] = useState<ReviewApproveItem[]>([]);
   const [activeCertIndex, setActiveCertIndex] = useState(0);
-  const [reviewedBy, setReviewedBy] = useState('');
   const [reviewNotes, setReviewNotes] = useState('');
   const [approving, setApproving] = useState(false);
   const [decisionTarget, setDecisionTarget] = useState<ReviewDecisionTarget>();
@@ -155,7 +152,8 @@ export default function ReviewQueuePage() {
     }
 
     void loadOptions().catch((error) => {
-      message.error(error instanceof Error ? error.message : '基础数据加载失败');
+      if (isAuthError(error)) return;
+      message.error(apiErrorMessage(error, '基础数据加载失败'));
     });
   }, []);
 
@@ -163,7 +161,6 @@ export default function ReviewQueuePage() {
     setCurrentReview(record);
     setCertificateForms(buildApproveItems(record, employees, certificateTypes));
     setActiveCertIndex(0);
-    setReviewedBy('');
     setReviewNotes(record.notes || '');
   }
 
@@ -181,7 +178,8 @@ export default function ReviewQueuePage() {
         message.success('待复核任务已全部处理');
       }
     } catch (error) {
-      message.error(error instanceof Error ? error.message : '刷新复核队列失败');
+      if (isAuthError(error)) return;
+      message.error(apiErrorMessage(error, '刷新复核队列失败'));
       setCurrentReview(undefined);
     } finally {
       actionRef.current?.reload();
@@ -209,10 +207,6 @@ export default function ReviewQueuePage() {
 
   async function handleApprove(continueToNext = false) {
     if (!currentReview) return;
-    if (!reviewedBy.trim()) {
-      antdMessage.warning('请输入复核人');
-      return;
-    }
     for (let i = 0; i < certificateForms.length; i++) {
       const item = certificateForms[i];
       if (!item.employee_id || !item.certificate_type_id || !item.holder_name?.trim()) {
@@ -226,7 +220,6 @@ export default function ReviewQueuePage() {
         ...item,
         holder_name: item.holder_name.trim(),
       })),
-      reviewed_by: reviewedBy.trim(),
       notes: reviewNotes.trim() || undefined,
       expected_updated_at: currentReview.updated_at,
     };
@@ -246,6 +239,7 @@ export default function ReviewQueuePage() {
         actionRef.current?.reload();
       }
     } catch (error) {
+      if (isAuthError(error)) return;
       if (isReviewStaleActionError(error)) {
         const description = reviewStaleActionMessage(error);
         setStaleActionError(description);
@@ -267,7 +261,6 @@ export default function ReviewQueuePage() {
         ReviewTask,
         {
           status: ReviewDecisionTarget['status'];
-          reviewed_by: string;
           notes?: string;
           expected_updated_at: string;
         }
@@ -275,7 +268,6 @@ export default function ReviewQueuePage() {
         `/reviews/${decisionTarget.review.id}/reject`,
         {
           status: decisionTarget.status,
-          reviewed_by: values.reviewed_by!.trim(),
           notes: values.notes,
           expected_updated_at: decisionTarget.review.updated_at,
         },
@@ -286,6 +278,7 @@ export default function ReviewQueuePage() {
       actionRef.current?.reload();
       return true;
     } catch (error) {
+      if (isAuthError(error)) return false;
       if (isReviewStaleActionError(error)) {
         const description = reviewStaleActionMessage(error);
         setStaleActionError(description);
@@ -307,7 +300,8 @@ export default function ReviewQueuePage() {
       const trace = await getResource<ReviewTaskTrace>(`/reviews/${record.id}/trace`);
       setCurrentTrace(trace);
     } catch (error) {
-      message.error(error instanceof Error ? error.message : '复核追溯链路加载失败');
+      if (isAuthError(error)) return;
+      message.error(apiErrorMessage(error, '复核追溯链路加载失败'));
     } finally {
       setTraceLoading(false);
     }
@@ -427,7 +421,8 @@ export default function ReviewQueuePage() {
             setLoadError(undefined);
             return { data, success: true };
           } catch (error) {
-            const description = error instanceof Error ? error.message : '复核任务加载失败';
+            if (isAuthError(error)) return { data: [], success: false };
+            const description = apiErrorMessage(error, '复核任务加载失败');
             setLoadError(description);
             message.error(description);
             return { data: [], success: false };
@@ -741,13 +736,6 @@ export default function ReviewQueuePage() {
             <ProCard title="复核信息（所有证书共享）">
               <Form layout="vertical">
                 <Space direction="vertical" size={12} style={{ width: '100%' }}>
-                  <Form.Item label="复核人">
-                    <Input
-                      value={reviewedBy}
-                      onChange={(e) => setReviewedBy(e.target.value)}
-                      placeholder="请输入复核人"
-                    />
-                  </Form.Item>
                   <Form.Item label="复核备注">
                     <Input.TextArea
                       value={reviewNotes}
@@ -785,7 +773,6 @@ export default function ReviewQueuePage() {
         }}
         onFinish={handleReject}
       >
-        <ProFormText name="reviewed_by" label="复核人" rules={[{ required: true, message: '请输入复核人' }]} />
         <ProFormTextArea
           name="notes"
           label={decisionTarget?.status === 'NEEDS_INFO' ? '补充说明' : '驳回原因'}

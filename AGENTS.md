@@ -8,7 +8,7 @@ product, not an MVP/demo, AI showcase, or one-off script workflow.
 
 ### Issue tracker
 
-本仓库的 issue 存放在 GitHub Issues（`jared-shuai/hr-certflow`），用 `gh` CLI 操作。外部 PR 不纳入 triage 队列。见 `docs/agents/issue-tracker.md`。
+本仓库的 issue 存放在 GitHub Issues（`jaredshuai/hr-certflow`），用 `gh` CLI 操作，支持子 issue 与原生阻塞依赖。外部 PR 不纳入 triage 队列。见 `docs/agents/issue-tracker.md`。
 
 ### Triage labels
 
@@ -16,7 +16,7 @@ product, not an MVP/demo, AI showcase, or one-off script workflow.
 
 ### Domain docs
 
-单上下文布局：仓库根目录一个 `CONTEXT.md` 和一个 `docs/adr/`，前后端共用。见 `docs/agents/domain.md`。
+单上下文布局：仓库根目录一个 `GLOSSARY.md` 和一个 `docs/adr/`，前后端共用。见 `docs/agents/domain.md`。
 
 ### MCP exploration cookbook
 
@@ -96,6 +96,7 @@ Cookbook Essentials` 段。
   solves the problem cleanly.
 - Keep custom code focused on business mapping, validation, API integration, and
   audit/trace behavior.
+- 修改或新建前端页面、表单、鉴权初始化、监控配置或前端单测前，若已加载 `frontend-platform-pitfalls` 技能，按需查阅其避坑基线。
 
 ## Release And Verification
 
@@ -123,6 +124,10 @@ rtk npm run build
 - If `DATABASE_URL` is missing, DB-backed pytest cases may skip. Report skipped
   integration coverage honestly and do not treat it as full DB evidence.
 - Use `rtk git diff --check` before finalizing broad edits.
+- Mutation testing is a nightly-only quality layer, never a pre-commit or PR gate.
+  `docs/mutation-testing.md` holds the pilot scope (audit and notification
+  redaction), commands, measured results, and known pitfalls. mutmut is only
+  installed by `uv sync --project backend --extra dev --extra mutation`.
 
 <!-- CODEGRAPH_START -->
 ## CodeGraph And Fast Context Routing
@@ -342,3 +347,16 @@ class name):
 
 > 四类工具各司其职、不可替代：`fast_context` 管"概念在哪"、`codegraph`
 > 管"谁调谁"、`codebase-memory` 管"静态指标 + 全景"、`rg` 兜底文本/计数/特殊符号。
+
+<!-- lazypack:start block=resident-discipline src=DECISIONS.md@0.7.0 gen=cee4751c0d95793d input=290a304bd63169bf fp=0e8a8af3a42d2b9e -->
+## 工程纪律指针 (lazypack-discipline)
+
+> 派生自 lazypack-discipline 固定层 DECISIONS.md@0.7.0（依据 lazypack-setup 内置快照编译，来源内容标识: 6f537b1ef390cbbfa9cea245fc615cb5f727fe2b；离线事实源查阅 lazypack-setup/references/DECISIONS.md）。本段为受管托管区，请勿手工破坏标记行。
+
+- **纪律唯一事实源**：固定层规则跨项目不变。如需修改固定层，须走 [多 AI 讨论章程（§9）](docs/agents/section9-discussion-protocol.md)。
+- **双角色门禁要求**：执行者和审查者都必须运行适用的质量门禁；未接线、不适用、运行失败等按事实报告，不宣称通过或已生效。
+- **角色与职责**：查阅 [docs/agents/roles.md](docs/agents/roles.md)，遵循各角色防撞车边界与项目指引。
+- **产物登记册**：查阅 [docs/ARTIFACTS.md](docs/ARTIFACTS.md)，一个东西只有一个家，未登记产物视为未决。
+- **编码标准**：查阅 [CODING_STANDARDS.md](CODING_STANDARDS.md)，执行者与审查者共同对照执行。
+- **发版纪律**：查阅 [RELEASE.md](RELEASE.md)，遵循 Conventional Commits 与 SemVer 版本映射。
+<!-- lazypack:end block=resident-discipline -->

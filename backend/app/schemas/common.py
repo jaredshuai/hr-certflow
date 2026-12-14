@@ -24,11 +24,27 @@ class HealthResponse(BaseModel):
 class MeResponse(BaseModel):
     """当前请求的可信操作人身份。
 
-    由网关 OIDC 认证后覆写 ``X-HR-Actor`` 注入，应用层只透传可信值。
-    ``name`` 为空表示未认证（过渡态 ``auth_required=False`` 时可见；
-    ``auth_required=True`` 时此接口在中间件层即返回 401，不会到达此处）。
+    ``authenticated=False`` 表示 dev 固定开发操作人（``source=dev-unauthenticated``），
+    不是真实登录身份。未认证请求在中间件层即返回 401，不会到达此处。
     """
 
     name: str | None
     source: str | None
     authenticated: bool
+
+
+class SessionMeResponse(MeResponse):
+    """jxccs-access 模式下的当前主体（业务会话，#33 第 3 步）。
+
+    ``name`` 为展示用姓名（``display_name``，缺失时退回 ``sub``）；``source`` 为中性标签：
+    真实登录为 ``oidc``（issuer 身份在 ``issuer_key``），mock 会话为 ``mock``；旧版存量会话里
+    的遗留值 ``casdoor`` 读回时同样按 ``oidc`` 返回。
+    ``csrf_token`` 供前端写请求放进 ``X-CSRF-Token`` 头。
+    """
+
+    issuer_key: str
+    sub: str
+    display_name: str | None
+    employee_id: str | None
+    department_ids: list[str]
+    csrf_token: str | None

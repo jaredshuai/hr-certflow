@@ -10,6 +10,7 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.core.config import Settings
+from app.core.telemetry import business_span
 
 _THINK_BLOCK_RE = re.compile(r"<think\b[^>]*>.*?</think>", re.IGNORECASE | re.DOTALL)
 _UNCLOSED_THINK_RE = re.compile(r"<think\b[^>]*>.*$", re.IGNORECASE | re.DOTALL)
@@ -368,27 +369,30 @@ class DifyClient:
         if not self.settings.dify_base_url or not self.settings.dify_api_key:
             raise RuntimeError("DIFY_BASE_URL and DIFY_API_KEY are required")
 
-        payload = {
-            "workflow_id": self.settings.dify_workflow_id,
-            "inputs": {
-                "file_url": request.file_url,
-                "document_id": request.document_id,
-            },
-            "response_mode": "blocking",
-            "user": request.user,
-        }
-        headers = {"Authorization": f"Bearer {self.settings.dify_api_key}"}
+        with business_span(
+            "dify.invoke", {"workflow.name": self.settings.dify_workflow_id}
+        ):
+            payload = {
+                "workflow_id": self.settings.dify_workflow_id,
+                "inputs": {
+                    "file_url": request.file_url,
+                    "document_id": request.document_id,
+                },
+                "response_mode": "blocking",
+                "user": request.user,
+            }
+            headers = {"Authorization": f"Bearer {self.settings.dify_api_key}"}
 
-        with httpx.Client(base_url=str(self.settings.dify_base_url), timeout=120) as client:
-            response = client.post("/v1/workflows/run", json=payload, headers=headers)
-            response.raise_for_status()
-            data = response.json()
+            with httpx.Client(base_url=str(self.settings.dify_base_url), timeout=120) as client:
+                response = client.post("/v1/workflows/run", json=payload, headers=headers)
+                response.raise_for_status()
+                data = response.json()
 
-        outputs = data.get("data", {}).get("outputs") or data.get("outputs") or {}
-        normalized_output = normalize_dify_outputs(outputs)
-        return DifyExtractionResponse(
-            workflow_run_id=data.get("workflow_run_id") or data.get("data", {}).get("workflow_run_id"),
-            model_name=normalized_output.get("model_name"),
-            output=normalized_output,
-            raw_response=data,
-        )
+            outputs = data.get("data", {}).get("outputs") or data.get("outputs") or {}
+            normalized_output = normalize_dify_outputs(outputs)
+            return DifyExtractionResponse(
+                workflow_run_id=data.get("workflow_run_id") or data.get("data", {}).get("workflow_run_id"),
+                model_name=normalized_output.get("model_name"),
+                output=normalized_output,
+                raw_response=data,
+            )

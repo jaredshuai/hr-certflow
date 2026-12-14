@@ -25,11 +25,10 @@ import type {
   ReviewTask,
   UploadIntent,
 } from '@/types/domain';
-import { apiErrorMessage, isReviewStaleActionError, reviewStaleActionMessage } from '@/utils/apiErrors';
+import { apiErrorMessage, isAuthError, isReviewStaleActionError, reviewStaleActionMessage } from '@/utils/apiErrors';
 import { documentStatusLabel } from '@/utils/displayLabels';
 import { certificateTypeSelectRequest, employeeSelectRequest } from '@/utils/formOptions';
 import { message } from '@/utils/messageApi';
-import { actorProvider } from '@/utils/actorProvider';
 
 interface CertificateFormValues {
   employee_id?: string;
@@ -42,7 +41,6 @@ interface CertificateFormValues {
   valid_from?: unknown;
   valid_to?: unknown;
   review_date?: unknown;
-  reviewed_by?: string;
   notes?: string;
 }
 
@@ -151,11 +149,11 @@ export default function UploadRecognitionPage() {
     return review;
   }
 
-  async function recognizeDocument(targetDocumentId: string, actor: string) {
+  async function recognizeDocument(targetDocumentId: string) {
     setRecognitionStatus('识别中');
 
     await postResource<RecognitionDispatch>(
-      `/documents/${targetDocumentId}/recognize-async?user=${encodeURIComponent(actor)}`,
+      `/documents/${targetDocumentId}/recognize-async`,
     );
 
     const pollIntervalMs = 2000;
@@ -213,11 +211,6 @@ export default function UploadRecognitionPage() {
     if (!validateUploadFile(selectedFile)) {
       return;
     }
-    const actor = actorProvider.getCurrent();
-    if (!actor) {
-      message.warning('请先在右上角设置当前操作人');
-      return;
-    }
     if (submitting) return;
 
     setErrorMessage(undefined);
@@ -249,17 +242,22 @@ export default function UploadRecognitionPage() {
         `/documents/${intent.document_id}/confirm-upload`,
       );
       setDocumentStatus(confirmedDocument.status);
+      const duplicateCount = confirmedDocument.duplicate_document_ids?.length ?? 0;
+      if (duplicateCount > 0) {
+        message.warning(`该文件与已有的 ${duplicateCount} 份证书原件内容相同，复核时请避免重复入库`);
+      }
       setUploading(false);
       setRecognizing(true);
       try {
-        await recognizeDocument(intent.document_id, actor.name);
+        await recognizeDocument(intent.document_id);
         message.success('上传和识别已完成，请复核后确认');
       } finally {
         setRecognizing(false);
       }
     } catch (error) {
+      if (isAuthError(error)) return;
       setRecognitionStatus('识别失败');
-      const description = error instanceof Error ? error.message : '上传识别失败';
+      const description = apiErrorMessage(error, '上传识别失败');
       setErrorMessage(description);
       message.error(description);
       setUploading(false);
@@ -272,21 +270,17 @@ export default function UploadRecognitionPage() {
       message.warning('请先上传文件');
       return;
     }
-    const actor = actorProvider.getCurrent();
-    if (!actor) {
-      message.warning('请先在右上角设置当前操作人');
-      return;
-    }
     if (submitting) return;
 
     setErrorMessage(undefined);
     setRecognizing(true);
     try {
-      await recognizeDocument(documentId, actor.name);
+      await recognizeDocument(documentId);
       message.success('重新识别已完成');
     } catch (error) {
+      if (isAuthError(error)) return;
       setRecognitionStatus('识别失败');
-      const description = error instanceof Error ? error.message : '重新识别失败';
+      const description = apiErrorMessage(error, '重新识别失败');
       setErrorMessage(description);
       message.error(description);
     } finally {
@@ -321,7 +315,6 @@ export default function UploadRecognitionPage() {
     };
     const payload: ReviewApprovePayload = {
       certificates: [certItem],
-      reviewed_by: values.reviewed_by!.trim(),
       notes: values.notes,
       expected_updated_at: reviewTaskUpdatedAt!,
     };
@@ -335,6 +328,7 @@ export default function UploadRecognitionPage() {
       setReviewTaskUpdatedAt(undefined);
       message.success('已生成正式持证记录');
     } catch (error) {
+      if (isAuthError(error)) return;
       if (isReviewStaleActionError(error)) {
         const description = reviewStaleActionMessage(error);
         setErrorMessage(`${description} 系统已重新获取当前待复核任务，请确认字段后再提交。`);
@@ -602,7 +596,6 @@ export default function UploadRecognitionPage() {
               tooltip="留空时，系统会按证书类型默认有效期和有效开始/发证日期自动计算"
             />
             <ProFormDatePicker name="review_date" label="复审日期" />
-            <ProFormText name="reviewed_by" label="复核人" rules={[{ required: true, message: '请输入复核人' }]} />
             <ProFormText name="notes" label="复核备注" />
           </ProForm>
         </ProCard>

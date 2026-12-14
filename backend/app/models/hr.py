@@ -57,7 +57,6 @@ class CertificateType(TimestampMixin, Base):
     name: Mapped[str] = mapped_column(String(255), unique=True, index=True, nullable=False)
     issuing_authority: Mapped[str | None] = mapped_column(String(255))
     default_validity_months: Mapped[int | None] = mapped_column(Integer)
-    is_required: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     force_manual_review: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     description: Mapped[str | None] = mapped_column(Text)
 
@@ -217,6 +216,14 @@ class ReminderTask(TimestampMixin, Base):
             "ix_reminder_task_certificate_status",
             "employee_certificate_id",
             "status",
+        ),
+        Index(
+            "uq_reminder_task_one_open_per_certificate",
+            "employee_certificate_id",
+            unique=True,
+            postgresql_where=text(
+                "status IN ('PENDING', 'FIRST_SENT', 'WAITING_FEEDBACK', 'SECOND_SENT', 'ESCALATED')"
+            ),
         ),
     )
 

@@ -22,16 +22,19 @@ import type {
   EmployeeCertificate,
   EmployeeCertificateTrace,
 } from '@/types/domain';
+import { apiErrorMessage, isAuthError, tableRequestFailure } from '@/utils/apiErrors';
 import {
   auditActionLabel,
   auditResourceTypeLabel,
   certificateStatusLabel,
-  certificateStatusOptions,
+  certificateStatusFormOptions,
   certificateStatusValueEnum,
   documentStatusLabel,
   feedbackStatusLabel,
   reminderStatusLabel,
+  replacedCertificateStatusFormOptions,
   reviewStatusLabel,
+  toCertificateFormStatus,
 } from '@/utils/displayLabels';
 import { downloadCsv } from '@/utils/download';
 import { emptyTableText } from '@/utils/emptyStates';
@@ -49,7 +52,6 @@ interface CertificateFormValues {
   valid_to?: unknown;
   review_date?: unknown;
   status?: CertificateStatus;
-  confirmed_by?: string;
 }
 
 function optionalText(value: string | undefined): string | undefined {
@@ -97,7 +99,8 @@ export default function CertificatesPage() {
     }
 
     void loadOptions().catch((error) => {
-      message.error(error instanceof Error ? error.message : '基础数据加载失败');
+      const failure = tableRequestFailure(error, '基础数据加载失败');
+      if (failure !== null) message.error(failure);
     });
   }, []);
 
@@ -116,12 +119,14 @@ export default function CertificatesPage() {
     const statusGroup = params.get('status_group');
     const validToFrom = params.get('valid_to_from');
     const validToTo = params.get('valid_to_to');
+    const onRoll = params.get('on_roll');
     return {
       ...(status && status in certificateStatusValueEnum ? { status: status as CertificateStatus } : {}),
       ...(certificateTypeId ? { certificate_type_id: certificateTypeId } : {}),
       ...(statusGroup ? { status_group: statusGroup } : {}),
       ...(validToFrom ? { valid_to_from: validToFrom } : {}),
       ...(validToTo ? { valid_to_to: validToTo } : {}),
+      ...(onRoll === 'true' ? { on_roll: 'true' } : {}),
     };
   }, [location.search]);
 
@@ -147,7 +152,6 @@ export default function CertificatesPage() {
       valid_to: formatDateValue(values.valid_to),
       review_date: formatDateValue(values.review_date),
       status: values.status || 'ACTIVE',
-      confirmed_by: optionalText(values.confirmed_by),
     };
 
     try {
@@ -161,7 +165,8 @@ export default function CertificatesPage() {
       actionRef.current?.reload();
       return true;
     } catch (error) {
-      message.error(error instanceof Error ? error.message : '持证记录保存失败');
+      if (isAuthError(error)) return false;
+      message.error(apiErrorMessage(error, '持证记录保存失败'));
       return false;
     }
   }
@@ -171,7 +176,8 @@ export default function CertificatesPage() {
       await downloadCsv('/certificates/export.csv', lastSearchParamsRef.current, 'employee-certificates.csv');
       message.success('持证记录已开始导出');
     } catch (error) {
-      message.error(error instanceof Error ? error.message : '持证记录导出失败');
+      if (isAuthError(error)) return;
+      message.error(apiErrorMessage(error, '持证记录导出失败'));
     }
   }
 
@@ -183,7 +189,8 @@ export default function CertificatesPage() {
       const trace = await getResource<EmployeeCertificateTrace>(`/certificates/${record.id}/trace`);
       setCurrentTrace(trace);
     } catch (error) {
-      message.error(error instanceof Error ? error.message : '追溯链路加载失败');
+      if (isAuthError(error)) return;
+      message.error(apiErrorMessage(error, '追溯链路加载失败'));
     } finally {
       setTraceLoading(false);
     }
@@ -287,15 +294,16 @@ export default function CertificatesPage() {
             setLoadError(undefined);
             return { data: result.data, total: result.total, success: true };
           } catch (error) {
-            const description = error instanceof Error ? error.message : '持证记录加载失败';
-            setLoadError(description);
-            message.error(description);
+            const failure = tableRequestFailure(error, '持证记录加载失败');
+            if (failure === null) return { data: [], success: false };
+            setLoadError(failure);
+            message.error(failure);
             return { data: [], success: false };
           }
         }}
         locale={{ emptyText: emptyTableText('暂无持证记录，请先上传识别或手动新增') }}
         toolbar={{
-          title: '当前与历史持证记录',
+          title: urlFilters.on_roll ? '当前与历史持证记录（仅在册员工）' : '当前与历史持证记录',
           actions: [
             <Button key="export" onClick={exportCertificates}>
               导出当前筛选
@@ -330,8 +338,7 @@ export default function CertificatesPage() {
                 valid_from: currentCertificate.valid_from,
                 valid_to: currentCertificate.valid_to,
                 review_date: currentCertificate.review_date,
-                status: currentCertificate.status,
-                confirmed_by: currentCertificate.confirmed_by,
+                status: toCertificateFormStatus(currentCertificate.status),
               }
             : { status: 'ACTIVE' as CertificateStatus }
         }
@@ -362,9 +369,18 @@ export default function CertificatesPage() {
           name="status"
           label="状态"
           rules={[{ required: true, message: '请选择状态' }]}
-          options={certificateStatusOptions}
+          options={
+            currentCertificate?.status === 'REPLACED'
+              ? replacedCertificateStatusFormOptions
+              : certificateStatusFormOptions
+          }
+          disabled={currentCertificate?.status === 'REPLACED'}
+          extra={
+            currentCertificate?.status === 'REPLACED'
+              ? '已替换的持证记录保持已替换，只能更正其它字段'
+              : '生效后系统按有效截止日期自动判定为有效、即将到期或已过期；补录的旧证会自动标为已替换'
+          }
         />
-        <ProFormText name="confirmed_by" label="确认人" />
       </DrawerForm>
 
       <Drawer

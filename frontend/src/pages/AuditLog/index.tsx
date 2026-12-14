@@ -9,6 +9,7 @@ import {
   auditResourceTypeLabel,
   auditResourceTypeOptions,
 } from '@/utils/displayLabels';
+import { apiErrorMessage, isAuthError } from '@/utils/apiErrors';
 import { emptyTableText } from '@/utils/emptyStates';
 import { message } from '@/utils/messageApi';
 
@@ -130,7 +131,8 @@ export default function AuditLogPage() {
             setLoadError(undefined);
             return { data, success: true };
           } catch (error) {
-            const description = error instanceof Error ? error.message : '审计日志加载失败';
+            if (isAuthError(error)) return { data: [], success: false };
+            const description = apiErrorMessage(error, '审计日志加载失败');
             setLoadError(description);
             message.error(description);
             return { data: [], success: false };

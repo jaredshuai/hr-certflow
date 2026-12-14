@@ -9,11 +9,12 @@ import { history, request } from '@umijs/max';
 import { getResource } from '@/services/api';
 import type {
   DashboardChartRow,
-  DashboardMissingRequiredItem,
   DashboardRiskRow,
   DashboardRiskTrace,
   DashboardSummary,
 } from '@/types/domain';
+import { apiErrorMessage, isAuthError, loadFailureState } from '@/utils/apiErrors';
+import { emptyDashboardSummary, isDashboardSummary, normalizeDashboardSummary } from '@/utils/dashboardSummary';
 import {
   auditActionLabel,
   auditResourceTypeLabel,
@@ -21,21 +22,11 @@ import {
   documentStatusLabel,
   reminderStatusLabel,
   reviewStatusLabel,
+  reminderClosedReasonLabel,
 } from '@/utils/displayLabels';
 import { emptyTableText } from '@/utils/emptyStates';
 import { useChartHeight } from '@/utils/useChartHeight';
 import { message } from '@/utils/messageApi';
-
-const emptyDashboardSummary: DashboardSummary = {
-  expiring_count: 0,
-  expired_count: 0,
-  pending_review_count: 0,
-  coverage: 0,
-  certificate_status_rows: [],
-  workload_rows: [],
-  pipeline_steps: [],
-  risk_rows: [],
-};
 
 interface ChartClickEvent {
   type?: string;
@@ -70,12 +61,19 @@ export default function DashboardPage() {
         const response = await request<DashboardSummary>('/dashboard/summary');
 
         if (!cancelled) {
-          setSummary(response);
+          setSummary(normalizeDashboardSummary(response));
+          if (!isDashboardSummary(response)) {
+            setLoadError('工作台数据格式异常，请刷新后重试。');
+          }
         }
       } catch (error) {
+        // 401/会话失效由全局鉴权闸门与登录跳转接管：不把登录问题显示成数据错误，
+        // 也不把统计卡片清成 0（Item #48）。
+        const failure = loadFailureState(error, '工作台数据加载失败', emptyDashboardSummary);
+        if (!failure) return;
         if (!cancelled) {
-          setSummary(emptyDashboardSummary);
-          setLoadError(error instanceof Error ? error.message : '工作台数据加载失败');
+          setSummary(failure.data);
+          setLoadError(failure.loadError);
         }
       } finally {
         if (!cancelled) {
@@ -123,7 +121,8 @@ export default function DashboardPage() {
       const trace = await getResource<DashboardRiskTrace>(`/dashboard/risk-items/${record.id}/trace`);
       setCurrentRiskTrace(trace);
     } catch (error) {
-      message.error(error instanceof Error ? error.message : '风险项追溯加载失败');
+      if (isAuthError(error)) return;
+      message.error(apiErrorMessage(error, '风险项追溯加载失败'));
     } finally {
       setRiskTraceLoading(false);
     }
@@ -318,40 +317,6 @@ export default function DashboardPage() {
               </Descriptions>
             </ProCard>
 
-            <ProCard title={`缺失必备证书（${currentRiskTrace.missing_required_items.length}）`}>
-              {currentRiskTrace.missing_required_items.length > 0 ? (
-                <ProTable<DashboardMissingRequiredItem>
-                  rowKey={(record) => `${record.employee_id}-${record.certificate_type_id}`}
-                  search={false}
-                  options={false}
-                  pagination={{ pageSize: 10, hideOnSinglePage: true }}
-                  dataSource={currentRiskTrace.missing_required_items}
-                  columns={[
-                    { title: '工号', dataIndex: 'employee_no', width: 100 },
-                    { title: '姓名', dataIndex: 'employee_name', width: 100 },
-                    { title: '部门', dataIndex: 'department', width: 120 },
-                    {
-                      title: '缺失证书',
-                      dataIndex: 'certificate_type_name',
-                      renderText: (_, record) => `${record.certificate_type_name}（${record.certificate_type_code}）`,
-                    },
-                    {
-                      title: '操作',
-                      valueType: 'option',
-                      width: 100,
-                      render: (_, record) => (
-                        <Button type="link" size="small" onClick={() => navigateTo(record.target_path)}>
-                          查看员工
-                        </Button>
-                      ),
-                    },
-                  ]}
-                />
-              ) : (
-                <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无缺失必备证书明细" />
-              )}
-            </ProCard>
-
             <ProCard title={`关联证书（${currentRiskTrace.certificates.length}）`}>
               {currentRiskTrace.certificates.length > 0 ? (
                 <Timeline
@@ -429,7 +394,7 @@ export default function DashboardPage() {
                         <Typography.Text strong>{reminderStatusLabel(task.status)}</Typography.Text>
                         <Typography.Text type="secondary">
                           发起：{task.trigger_date} / 截止：{task.due_date || '-'} / 关闭原因：
-                          {task.closed_reason || '-'}
+                          {reminderClosedReasonLabel(task.closed_reason)}
                         </Typography.Text>
                       </Space>
                     ),

@@ -82,10 +82,23 @@ Expected shared-k3s URLs:
 - Dev: http://10.34.200.180/hr-certflow-dev/
 - Release: http://10.34.200.180/hr-certflow/
 
-Smoke endpoints:
+Smoke targets:
 
 - Web: `GET /hr-certflow-dev/` or `GET /hr-certflow/`
-- API: `GET /hr-certflow-dev/api/v1/health` or `GET /hr-certflow/api/v1/health`
+- API probe: `python scripts/smoke_api_probe.py --namespace <namespace>`, which
+  checks the cluster-internal `/_internal/healthz` path through the Kubernetes
+  API proxy and falls back to Deployment readiness when proxy access is absent
+- `/api/v1/health` remains session-protected in dev and is not an unauthenticated
+  smoke endpoint.
+- `GET /_internal/metrics` is an optional Prometheus text endpoint. It stays
+  unregistered to callers unless `METRICS_ENABLED=true`, and an empty
+  `METRICS_ALLOWED_CIDRS` denies every source. The public Ingress does not
+  route this path. The release runbook lists the cluster-side switches.
+- OpenTelemetry tracing is optional and off by default. It needs both
+  `OTEL_ENABLED=true` and an OTLP endpoint (`OTEL_EXPORTER_OTLP_ENDPOINT`, or a
+  full `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`); the Helm chart exposes the same
+  switches under `otel.enabled` / `otel.otlpEndpoint` and emits no `OTEL_*`
+  variables from public defaults.
 
 The chart assumes infra has already provisioned:
 

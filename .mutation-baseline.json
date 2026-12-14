@@ -1,0 +1,10 @@
+{
+  "version": "1.0",
+  "updated": "2026-12-01T03:04:11Z",
+  "baseline": {
+    "score": 95.58,
+    "killed": 238,
+    "survived": 11,
+    "total": 249
+  }
+}

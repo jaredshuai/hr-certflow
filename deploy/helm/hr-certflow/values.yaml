@@ -110,9 +110,62 @@ migrations:
       cpu: 250m
       memory: 256Mi
 
+# GlitchTip 前端错误监控（公仓默认关闭）。
+# 启用时由部署侧私有 values overlay 覆盖：glitchtip.enabled=true 并提供真实
+# dsn（内网地址绝不进公仓）；chart 据此生成 ConfigMap 并以 subPath 覆盖 web
+# 镜像内的 glitchtip-config.js 占位文件。environment/release 可选：
+# environment 缺省时前端按应用前缀自动推断 dev/release；release 留空时
+# chart 自动回退为当前 web 镜像 tag（images.web.tag），发版只更新镜像 tag
+# 即完成错误事件版本聚合，无需手工同步；显式传入（任何非空白标量，含 "0"）
+# 则以显式值覆盖。回退值是 chart 默认占位 latest 或空串时 release 字段整体
+# 省略——latest/空不是有意义的版本，注入只会把事件聚到伪版本。
+glitchtip:
+  enabled: false
+  dsn: ""
+  environment: ""
+  release: ""
+
+# 公共反馈小组件运行时注入（公仓默认关闭，url/appId 恒为空）。
+# 启用时由部署侧私有 values overlay 覆盖：enabled=true 并提供脚本地址与应用标识，
+# chart 据此生成 ConfigMap 并以 subPath 覆盖 web 镜像内的 feedback-config.js 占位文件。
+# url 允许站内相对路径（以单个 `/` 开头）或 http/https 绝对地址；前端会拒绝
+# javascript:/data:/协议相对等非法值，未启用或地址非法时零 DOM、零网络请求。
+feedbackWidget:
+  enabled: false
+  url: ""
+  appId: ""
+
+# 可选只读 Prometheus 端点。默认全关，普通 helm template 不增加 Service、注解或环境变量。
+# 抓取网段由集群侧注入，这里保持为空。公开 Ingress 不转发 /_internal/metrics。
+# metrics.ingress 是独立的 Exact 路径 Ingress，只有同时提供 className 与 host 才允许打开。
+metrics:
+  enabled: false
+  allowedCidrs: []
+  trustedProxyCidrs: []
+  service:
+    enabled: false
+  ingress:
+    enabled: false
+    className: ""
+    host: ""
+
+# Opt-in OpenTelemetry tracing. Off by default: a default helm template emits
+# no OTEL_* environment variables. Enable only from a deployment-side values
+# overlay and point otlpEndpoint at an internal collector (never commit real
+# internal addresses to this public chart).
+otel:
+  enabled: false
+  otlpEndpoint: ""
+  deploymentEnvironment: ""
+  apiServiceName: hr-certflow-api
+  workerServiceName: hr-certflow-worker
+  beatServiceName: hr-certflow-beat
+
 ingress:
   enabled: true
   className: traefik
   host: ""
   pathPrefix: /hr-certflow-dev
+  # 为 true 时追加 <pathPrefix>/auth → api（jxccs-access 的 /auth/* 路由）。dev 与 release 均开启。
+  authPath: false
   annotations: {}

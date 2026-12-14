@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import csv
 from collections.abc import Iterable
+from datetime import UTC, datetime
 from io import StringIO
 from uuid import UUID
 
@@ -10,6 +11,7 @@ from fastapi.responses import Response
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
+from app.api.access import employee_collection, employee_item, require_permission
 from app.api.deps import RequestContext, audit_context_kwargs, get_request_context
 from app.db.session import get_db
 from app.domain.enums import CertificateStatus, EmploymentStatus
@@ -37,8 +39,16 @@ from app.schemas.employees import (
     EmployeeUpdate,
 )
 from app.services.audit import record_audit
+from app.services.certificates import close_reminder_tasks_for_employee
 
 router = APIRouter()
+
+# S-01 补齐的业务 PEP（jxccs-access 启用时生效，未启用时为空操作）：
+# 读 employee.view；写/导入/导出 employee.manage。导出含全量 PII（手机/邮箱），从 manage。
+_VIEW_COLLECTION = [Depends(require_permission("employee.view", employee_collection))]
+_VIEW_ITEM = [Depends(require_permission("employee.view", employee_item))]
+_MANAGE_COLLECTION = [Depends(require_permission("employee.manage", employee_collection))]
+_MANAGE_ITEM = [Depends(require_permission("employee.manage", employee_item))]
 
 _EMPLOYEE_IMPORT_FIELD_ALIASES = {
     "工号": "employee_no",
@@ -163,6 +173,21 @@ def parse_employee_import_csv(content: str) -> tuple[list[tuple[int, EmployeeCre
     return rows, errors
 
 
+def _close_reminder_tasks_if_left(
+    db: Session,
+    employee: Employee,
+    original_status: EmploymentStatus,
+    request_context: RequestContext | None,
+) -> None:
+    if employee.employment_status == EmploymentStatus.LEFT and original_status != EmploymentStatus.LEFT:
+        close_reminder_tasks_for_employee(
+            db,
+            employee.id,
+            now=datetime.now(UTC),
+            audit=audit_context_kwargs(request_context),
+        )
+
+
 def import_employee_rows(
     db: Session,
     rows: Iterable[tuple[int, EmployeeCreate]],
@@ -186,9 +211,11 @@ def import_employee_rows(
         payload_data = payload.model_dump()
         if employee:
             before = EmployeeRead.model_validate(employee).model_dump(mode="json")
+            original_status = employee.employment_status
             for field, value in payload_data.items():
                 if field != "employee_no":
                     setattr(employee, field, value)
+            _close_reminder_tasks_if_left(db, employee, original_status, request_context)
             record_audit(
                 db,
                 action="employee.import.update",
@@ -234,8 +261,11 @@ def _employee_statement(
     position: str | None = None,
     employment_status: EmploymentStatus | None = None,
     missing_certificate_type_id: UUID | None = None,
+    on_roll: bool | None = None,
 ):
     statement = select(Employee)
+    if on_roll:
+        statement = statement.where(Employee.employment_status != EmploymentStatus.LEFT)
     if keyword:
         like = f"%{keyword.strip()}%"
         statement = statement.where(
@@ -292,7 +322,7 @@ def build_employee_import_template_csv() -> str:
     return "\ufeff" + output.getvalue()
 
 
-@router.get("", response_model=list[EmployeeRead])
+@router.get("", response_model=list[EmployeeRead], dependencies=_VIEW_COLLECTION)
 def list_employees(
     db: Session = Depends(get_db),
     limit: int = 100,
@@ -302,7 +332,7 @@ def list_employees(
     return list(db.scalars(statement).all())
 
 
-@router.get("/page", response_model=EmployeePageRead)
+@router.get("/page", response_model=EmployeePageRead, dependencies=_VIEW_COLLECTION)
 def page_employees(
     db: Session = Depends(get_db),
     current: int = 1,
@@ -314,6 +344,7 @@ def page_employees(
     position: str | None = None,
     employment_status: EmploymentStatus | None = None,
     missing_certificate_type_id: UUID | None = None,
+    on_roll: bool | None = None,
 ) -> EmployeePageRead:
     current = max(current, 1)
     page_size = min(max(page_size, 1), 200)
@@ -325,6 +356,7 @@ def page_employees(
         position=position,
         employment_status=employment_status,
         missing_certificate_type_id=missing_certificate_type_id,
+        on_roll=on_roll,
     )
     total = int(db.scalar(select(func.count()).select_from(filtered.subquery())) or 0)
     rows = db.scalars(
@@ -333,7 +365,7 @@ def page_employees(
     return EmployeePageRead(data=[EmployeeRead.model_validate(row) for row in rows], total=total)
 
 
-@router.get("/export.csv")
+@router.get("/export.csv", dependencies=_MANAGE_COLLECTION)
 def export_employees_csv(
     db: Session = Depends(get_db),
     keyword: str | None = None,
@@ -343,6 +375,7 @@ def export_employees_csv(
     position: str | None = None,
     employment_status: EmploymentStatus | None = None,
     missing_certificate_type_id: UUID | None = None,
+    on_roll: bool | None = None,
 ) -> Response:
     rows = db.scalars(
         _employee_statement(
@@ -353,6 +386,7 @@ def export_employees_csv(
             position=position,
             employment_status=employment_status,
             missing_certificate_type_id=missing_certificate_type_id,
+            on_roll=on_roll,
         ).order_by(Employee.created_at.desc())
     ).all()
     return Response(
@@ -362,7 +396,7 @@ def export_employees_csv(
     )
 
 
-@router.get("/import-template.csv")
+@router.get("/import-template.csv", dependencies=_VIEW_COLLECTION)
 def export_employee_import_template_csv() -> Response:
     return Response(
         content=build_employee_import_template_csv(),
@@ -371,7 +405,7 @@ def export_employee_import_template_csv() -> Response:
     )
 
 
-@router.post("/import.csv", response_model=EmployeeImportResultRead)
+@router.post("/import.csv", response_model=EmployeeImportResultRead, dependencies=_MANAGE_COLLECTION)
 async def import_employees_csv(
     file: UploadFile = File(...),
     db: Session = Depends(get_db),
@@ -407,7 +441,7 @@ def _load_employee_trace_audit_logs(
     return load_audit_logs_for_resources(db, resource_ids)
 
 
-@router.get("/{employee_id}/trace", response_model=EmployeeTraceRead)
+@router.get("/{employee_id}/trace", response_model=EmployeeTraceRead, dependencies=_VIEW_ITEM)
 def get_employee_trace(
     employee_id: UUID,
     db: Session = Depends(get_db),
@@ -563,7 +597,12 @@ def get_employee_trace(
     )
 
 
-@router.post("", response_model=EmployeeRead, status_code=status.HTTP_201_CREATED)
+@router.post(
+    "",
+    response_model=EmployeeRead,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=_MANAGE_COLLECTION,
+)
 def create_employee(
     payload: EmployeeCreate,
     db: Session = Depends(get_db),
@@ -585,7 +624,7 @@ def create_employee(
     return employee
 
 
-@router.patch("/{employee_id}", response_model=EmployeeRead)
+@router.patch("/{employee_id}", response_model=EmployeeRead, dependencies=_MANAGE_ITEM)
 def update_employee(
     employee_id: UUID,
     payload: EmployeeUpdate,
@@ -597,8 +636,10 @@ def update_employee(
         raise HTTPException(status_code=404, detail="Employee not found")
 
     before = EmployeeRead.model_validate(employee).model_dump(mode="json")
+    original_status = employee.employment_status
     for field, value in payload.model_dump(exclude_unset=True).items():
         setattr(employee, field, value)
+    _close_reminder_tasks_if_left(db, employee, original_status, request_context)
     record_audit(
         db,
         action="employee.update",
