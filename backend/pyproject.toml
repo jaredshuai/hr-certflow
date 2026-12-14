@@ -51,7 +51,7 @@ dev = [
 # .mutmut-cache，配方链路的解析器与夜跑脚本都按 2.x 口径读取。日常开发不安装，
 # 夜跑/手动实跑时显式叠加：uv sync --project backend --extra dev --extra mutation
 mutation = [
-    "mutmut<3",
+    "mutmut<4",
 ]
 
 [tool.setuptools.packages.find]
