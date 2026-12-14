@@ -40,7 +40,8 @@
 | `DESIGN.md` | 规则与术语 | `current` | 前端维护者 / 视觉令牌或组件约定变化时 | 前端设计系统与页面指引 |
 | `docs/agents/triage-labels.md` | 规则与术语 | `current` | 维护者 / 标签集合变化时 | 五个 triage 标签到本仓标签串的映射 |
 | `docs/agents/domain.md` | 规则与术语 | `current` | 规划者 / 词汇表或 ADR 布局变化时 | 领域文档读取顺序；声明 `GLOSSARY.md` + `docs/adr/` 单上下文布局 |
-| `docs/agents/mcp-cookbook.md` | 规则与术语 | `reference` | 维护者 / MCP 工具或版本变化时 | 4 MCP / 18 工具通用速查；`AGENTS.md` 已内联高频要点 |
+| `docs/agents/mcp-cookbook.md` | 规则与术语 | `reference` | 维护者 / MCP 工具或版本变化时 | 4 MCP / 18 工具通用速查；`docs/agents/mcp-exploration-guide.md` 收录本仓路由与高频要点 |
+| `docs/agents/mcp-exploration-guide.md` | 规则与术语 | `current` | 维护者 / MCP 路由或高频要点变化时 | `AGENTS.md` 按需引用的本仓 MCP 路由、实测陷阱与 Cookbook 高频要点 |
 | `docs/agents/section9-discussion-protocol.md` | 规则与术语 | `current` | 维护者 / 固定层讨论流程变化时（重跑 `/lazypack-setup` 更新） | §9 多 AI 讨论章程执行规程；`docs/agents/roles.md` 与 `AGENTS.md` 指向本文件 |
 | `docs/engineering-baseline.md` | 规则与术语 | `current` | 维护者 / 运行时、依赖或 CI action 版本变化时 | Node.js 24 / TypeScript 6 / Python 3.12 / uv / ruff / ty / pytest 基线，须与 CI 和 Dockerfile 对齐 |
 | `docs/architecture.md` | 设计与决策 | `current` | 规划者 / 架构边界或技术选型变化时 | 架构决策记录：组件边界、核心流程、状态机 |
