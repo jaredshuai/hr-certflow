@@ -1,19 +1,18 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable
-from urllib.parse import urlencode
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session, selectinload
 
+from app.api.access import dashboard_collection, require_permission
 from app.db.session import get_db
 from app.domain.enums import CertificateStatus, DocumentStatus, EmploymentStatus, ReminderTaskStatus, ReviewStatus
 from app.models import (
     AuditLog,
     CertificateDocument,
-    CertificateType,
     Employee,
     EmployeeCertificate,
     ReminderTask,
@@ -22,7 +21,6 @@ from app.models import (
 from app.schemas.certificates import EmployeeCertificateRead, TraceAuditLogRead
 from app.schemas.dashboard import (
     DashboardChartRow,
-    DashboardMissingRequiredItem,
     DashboardPipelineStep,
     DashboardRiskRow,
     DashboardRiskTraceRead,
@@ -30,8 +28,12 @@ from app.schemas.dashboard import (
 )
 from app.schemas.documents import CertificateDocumentRead, ReviewTaskRead
 from app.schemas.reminders import ReminderTaskRead
+from app.services.certificates import on_roll_employee_ids
 
 router = APIRouter()
+
+# S-01 补齐：看板读数与风险下钻挂 dashboard.view（风险项非独立资源，统一按集合级送判）。
+_VIEW_COLLECTION = [Depends(require_permission("dashboard.view", dashboard_collection))]
 
 CERTIFICATE_STATUS_LABELS = {
     CertificateStatus.DRAFT: "草稿",
@@ -39,7 +41,6 @@ CERTIFICATE_STATUS_LABELS = {
     CertificateStatus.ACTIVE: "有效",
     CertificateStatus.EXPIRING: "即将到期",
     CertificateStatus.EXPIRED: "已过期",
-    CertificateStatus.RENEWED: "已续证",
     CertificateStatus.REPLACED: "已替换",
     CertificateStatus.ARCHIVED: "已归档",
 }
@@ -54,12 +55,14 @@ OPEN_REMINDER_STATUSES = (
     ReminderTaskStatus.SECOND_SENT,
     ReminderTaskStatus.ESCALATED,
 )
+# 持证记录下钻统一限定在册员工，与看板数字口径一致。
+ON_ROLL_CERTIFICATES_PATH = "/certificates?on_roll=true"
+
 RISK_ROW_DEFINITIONS = {
-    "expired-certificates": ("已过期证书", "需跟进", "/certificates?status=EXPIRED"),
+    "expired-certificates": ("已过期证书", "需跟进", f"{ON_ROLL_CERTIFICATES_PATH}&status=EXPIRED"),
     "failed-documents": ("识别失败文件", "需跟进", "/documents?status=FAILED"),
     "pending-reviews": ("待复核识别", "处理中", "/review-queue"),
     "second-reminders": ("二次或升级提醒", "升级前", "/reminders?status=SECOND_SENT&status=ESCALATED"),
-    "missing-required-certificates": ("缺失必备证书", "需跟进", "/reports"),
 }
 
 
@@ -70,7 +73,12 @@ def _count(db: Session, statement) -> int:
 def _count_certificates(db: Session, *statuses: CertificateStatus) -> int:
     return _count(
         db,
-        select(func.count()).select_from(EmployeeCertificate).where(EmployeeCertificate.status.in_(statuses)),
+        select(func.count())
+        .select_from(EmployeeCertificate)
+        .where(
+            EmployeeCertificate.status.in_(statuses),
+            EmployeeCertificate.employee_id.in_(on_roll_employee_ids()),
+        ),
     )
 
 
@@ -93,72 +101,6 @@ def _count_reminders(db: Session, *statuses: ReminderTaskStatus) -> int:
         db,
         select(func.count()).select_from(ReminderTask).where(ReminderTask.status.in_(statuses)),
     )
-
-
-def _missing_required_certificate_items(
-    db: Session,
-    *,
-    limit: int | None = None,
-) -> list[DashboardMissingRequiredItem]:
-    active_employees = list(
-        db.scalars(
-            select(Employee)
-            .where(Employee.employment_status == EmploymentStatus.ACTIVE)
-            .order_by(Employee.employee_no.asc())
-        ).all()
-    )
-    required_types = list(
-        db.scalars(
-            select(CertificateType).where(CertificateType.is_required.is_(True)).order_by(CertificateType.name.asc())
-        ).all()
-    )
-    if not active_employees or not required_types:
-        return []
-
-    active_employee_ids = {employee.id for employee in active_employees}
-    required_type_ids = {certificate_type.id for certificate_type in required_types}
-    covered_pairs = {
-        (employee_id, certificate_type_id)
-        for employee_id, certificate_type_id in db.execute(
-            select(EmployeeCertificate.employee_id, EmployeeCertificate.certificate_type_id).where(
-                EmployeeCertificate.employee_id.in_(active_employee_ids),
-                EmployeeCertificate.certificate_type_id.in_(required_type_ids),
-                EmployeeCertificate.status.in_(ACTIVE_COVERAGE_STATUSES),
-            )
-        )
-    }
-
-    items: list[DashboardMissingRequiredItem] = []
-    for employee in active_employees:
-        for certificate_type in required_types:
-            if (employee.id, certificate_type.id) in covered_pairs:
-                continue
-            items.append(
-                DashboardMissingRequiredItem(
-                    employee_id=employee.id,
-                    employee_no=employee.employee_no,
-                    employee_name=employee.name,
-                    department=employee.department,
-                    certificate_type_id=certificate_type.id,
-                    certificate_type_code=certificate_type.code,
-                    certificate_type_name=certificate_type.name,
-                    target_path="/employees?"
-                    + urlencode(
-                        {
-                            "employment_status": EmploymentStatus.ACTIVE.value,
-                            "missing_certificate_type_id": str(certificate_type.id),
-                            "employee_no": employee.employee_no,
-                        }
-                    ),
-                )
-            )
-            if limit is not None and len(items) >= limit:
-                return items
-    return items
-
-
-def _count_missing_required_certificates(db: Session) -> int:
-    return len(_missing_required_certificate_items(db))
 
 
 def _risk_row(risk_id: str, count: int) -> DashboardRiskRow:
@@ -209,7 +151,6 @@ def _dashboard_risk_trace_payload(
     review_tasks: list[ReviewTask] | None = None,
     reminder_tasks: list[ReminderTask] | None = None,
     audit_logs: list[AuditLog] | None = None,
-    missing_required_items: list[DashboardMissingRequiredItem] | None = None,
 ) -> DashboardRiskTraceRead:
     return DashboardRiskTraceRead(
         risk=risk,
@@ -230,17 +171,20 @@ def _dashboard_risk_trace_payload(
             )
             for log in audit_logs or []
         ],
-        missing_required_items=missing_required_items or [],
     )
 
 
-@router.get("/summary", response_model=DashboardSummaryRead)
+@router.get("/summary", response_model=DashboardSummaryRead, dependencies=_VIEW_COLLECTION)
 def get_dashboard_summary(db: Session = Depends(get_db)) -> DashboardSummaryRead:
-    employee_count = _count(db, select(func.count()).select_from(Employee))
+    employee_count = _count(
+        db,
+        select(func.count()).select_from(Employee).where(Employee.employment_status != EmploymentStatus.LEFT),
+    )
     covered_employee_count = _count(
         db,
         select(func.count(func.distinct(EmployeeCertificate.employee_id))).where(
-            EmployeeCertificate.status.in_(ACTIVE_COVERAGE_STATUSES)
+            EmployeeCertificate.status.in_(ACTIVE_COVERAGE_STATUSES),
+            EmployeeCertificate.employee_id.in_(on_roll_employee_ids()),
         ),
     )
 
@@ -252,13 +196,13 @@ def get_dashboard_summary(db: Session = Depends(get_db)) -> DashboardSummaryRead
     pending_review_count = _count_reviews(db, *PENDING_REVIEW_STATUSES)
     second_reminder_count = _count_reminders(db, *SECOND_REMINDER_STATUSES)
     open_reminder_count = _count_reminders(db, *OPEN_REMINDER_STATUSES)
-    archived_count = _count_certificates(db, *ACTIVE_COVERAGE_STATUSES)
-    missing_required_count = _count_missing_required_certificates(db)
+    current_certificate_count = _count_certificates(db, *ACTIVE_COVERAGE_STATUSES)
 
     certificate_status_counts = [
         (status, int(count))
         for status, count in db.execute(
             select(EmployeeCertificate.status, func.count())
+            .where(EmployeeCertificate.employee_id.in_(on_roll_employee_ids()))
             .group_by(EmployeeCertificate.status)
             .order_by(EmployeeCertificate.status)
         )
@@ -275,8 +219,7 @@ def get_dashboard_summary(db: Session = Depends(get_db)) -> DashboardSummaryRead
         pending_review_count=pending_review_count,
         second_reminder_count=second_reminder_count,
         open_reminder_count=open_reminder_count,
-        archived_count=archived_count,
-        missing_required_count=missing_required_count,
+        current_certificate_count=current_certificate_count,
         certificate_status_counts=certificate_status_counts,
     )
 
@@ -293,23 +236,30 @@ def build_dashboard_summary(
     pending_review_count: int,
     second_reminder_count: int,
     open_reminder_count: int,
-    archived_count: int,
+    current_certificate_count: int,
     certificate_status_counts: Iterable[tuple[CertificateStatus, int]],
-    missing_required_count: int = 0,
 ) -> DashboardSummaryRead:
     coverage = round((covered_employee_count / employee_count) * 100, 1) if employee_count else 0
     certificate_status_rows = [
         DashboardChartRow(
             category=CERTIFICATE_STATUS_LABELS[status],
             count=count,
-            target_path=f"/certificates?status={status.value}",
+            target_path=f"{ON_ROLL_CERTIFICATES_PATH}&status={status.value}",
         )
         for status, count in certificate_status_counts
         if count
     ]
     workload_rows = [
-        DashboardChartRow(category="即将到期", count=expiring_count, target_path="/certificates?status=EXPIRING"),
-        DashboardChartRow(category="已过期", count=expired_count, target_path="/certificates?status=EXPIRED"),
+        DashboardChartRow(
+            category="即将到期",
+            count=expiring_count,
+            target_path=f"{ON_ROLL_CERTIFICATES_PATH}&status=EXPIRING",
+        ),
+        DashboardChartRow(
+            category="已过期",
+            count=expired_count,
+            target_path=f"{ON_ROLL_CERTIFICATES_PATH}&status=EXPIRED",
+        ),
         DashboardChartRow(category="识别失败", count=failed_document_count, target_path="/documents?status=FAILED"),
         DashboardChartRow(category="待复核", count=pending_review_count, target_path="/review-queue"),
         DashboardChartRow(
@@ -317,7 +267,6 @@ def build_dashboard_summary(
             count=second_reminder_count,
             target_path="/reminders?status=SECOND_SENT&status=ESCALATED",
         ),
-        DashboardChartRow(category="缺失必备", count=missing_required_count, target_path="/reports"),
     ]
 
     pipeline_steps = [
@@ -341,9 +290,9 @@ def build_dashboard_summary(
         ),
         DashboardPipelineStep(
             title="正式入库",
-            description=f"{archived_count} 件已入库",
-            count=archived_count,
-            target_path="/certificates?status_group=current",
+            description=f"{current_certificate_count} 件已入库",
+            count=current_certificate_count,
+            target_path=f"{ON_ROLL_CERTIFICATES_PATH}&status_group=current",
         ),
         DashboardPipelineStep(
             title="到期提醒",
@@ -358,7 +307,6 @@ def build_dashboard_summary(
         _risk_row("failed-documents", failed_document_count),
         _risk_row("pending-reviews", pending_review_count),
         _risk_row("second-reminders", second_reminder_count),
-        _risk_row("missing-required-certificates", missing_required_count),
     ]
 
     return DashboardSummaryRead(
@@ -378,7 +326,10 @@ def _trace_expired_certificates(db: Session, limit: int) -> DashboardRiskTraceRe
     certificates = list(
         db.scalars(
             select(EmployeeCertificate)
-            .where(EmployeeCertificate.status == CertificateStatus.EXPIRED)
+            .where(
+                EmployeeCertificate.status == CertificateStatus.EXPIRED,
+                EmployeeCertificate.employee_id.in_(on_roll_employee_ids()),
+            )
             .order_by(EmployeeCertificate.updated_at.desc())
             .limit(limit)
         ).all()
@@ -454,14 +405,6 @@ def _trace_failed_documents(db: Session, limit: int) -> DashboardRiskTraceRead:
     )
 
 
-def _trace_missing_required_certificates(db: Session, limit: int) -> DashboardRiskTraceRead:
-    missing_items = _missing_required_certificate_items(db, limit=limit)
-    return _dashboard_risk_trace_payload(
-        risk=_risk_row("missing-required-certificates", _count_missing_required_certificates(db)),
-        missing_required_items=missing_items,
-    )
-
-
 def _trace_pending_reviews(db: Session, limit: int) -> DashboardRiskTraceRead:
     count = _count_reviews(db, *PENDING_REVIEW_STATUSES)
     review_tasks = list(
@@ -522,13 +465,16 @@ def _trace_second_reminders(db: Session, limit: int) -> DashboardRiskTraceRead:
 _RISK_TRACE_HANDLERS: dict[str, Callable[[Session, int], DashboardRiskTraceRead]] = {
     "expired-certificates": _trace_expired_certificates,
     "failed-documents": _trace_failed_documents,
-    "missing-required-certificates": _trace_missing_required_certificates,
     "pending-reviews": _trace_pending_reviews,
     "second-reminders": _trace_second_reminders,
 }
 
 
-@router.get("/risk-items/{risk_id}/trace", response_model=DashboardRiskTraceRead)
+@router.get(
+    "/risk-items/{risk_id}/trace",
+    response_model=DashboardRiskTraceRead,
+    dependencies=_VIEW_COLLECTION,
+)
 def get_dashboard_risk_trace(
     risk_id: str,
     db: Session = Depends(get_db),

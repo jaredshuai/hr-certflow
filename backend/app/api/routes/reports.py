@@ -12,6 +12,7 @@ from fastapi.responses import Response
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.api.access import report_collection, require_permission
 from app.db.session import get_db
 from app.domain.enums import CertificateStatus, EmploymentStatus
 from app.models import CertificateType, Employee, EmployeeCertificate
@@ -24,8 +25,17 @@ from app.schemas.reports import (
 
 router = APIRouter()
 
+# S-01 补齐：读 report.view；CSV 导出汇总全组织数据，从 report.manage。
+_VIEW_COLLECTION = [Depends(require_permission("report.view", report_collection))]
+_MANAGE_COLLECTION = [Depends(require_permission("report.manage", report_collection))]
+
 ACTIVE_COVERAGE_STATUSES = {CertificateStatus.ACTIVE, CertificateStatus.EXPIRING}
 RISK_STATUSES = {CertificateStatus.EXPIRING, CertificateStatus.EXPIRED}
+
+
+def _certificates_path(params: dict[str, str]) -> str:
+    # 持证记录下钻统一限定在册员工，与报表数字口径一致。
+    return "/certificates?" + urlencode({"on_roll": "true", **params})
 
 
 def _coverage_ratio(covered_count: int, total_count: int) -> float:
@@ -45,7 +55,8 @@ def build_certificate_coverage_report(
     certificate_types: list[CertificateType],
     certificates: list[EmployeeCertificate],
 ) -> CertificateCoverageReportRead:
-    active_employees = [employee for employee in employees if employee.employment_status == EmploymentStatus.ACTIVE]
+    # 在册员工 = 非离职；离职员工的持证记录不计入覆盖和风险（与看板、下钻口径一致）。
+    active_employees = [employee for employee in employees if employee.employment_status != EmploymentStatus.LEFT]
     active_employee_ids = {employee.id for employee in active_employees}
     covered_employee_ids = {
         certificate.employee_id
@@ -67,73 +78,47 @@ def build_certificate_coverage_report(
             employee_count=len(employee_ids),
             covered_employee_count=len(department_covered_ids[department]),
             coverage=_coverage_ratio(len(department_covered_ids[department]), len(employee_ids)),
-            target_path="/employees?"
-            + urlencode({"department": department, "employment_status": EmploymentStatus.ACTIVE.value}),
+            target_path="/employees?" + urlencode({"department": department, "on_roll": "true"}),
         )
         for department, employee_ids in sorted(department_employee_ids.items())
     ]
 
     certificates_by_type: dict[str, list[EmployeeCertificate]] = defaultdict(list)
-    for certificate in certificates:
+    on_roll_certificates = [item for item in certificates if item.employee_id in active_employee_ids]
+    for certificate in on_roll_certificates:
         certificates_by_type[str(certificate.certificate_type_id)].append(certificate)
 
     certificate_type_risk_rows: list[CertificateTypeRiskRow] = []
     for certificate_type in sorted(certificate_types, key=lambda item: item.name):
-        is_required = bool(getattr(certificate_type, "is_required", True))
-        type_certificates = certificates_by_type[str(certificate_type.id)]
+        type_id = str(certificate_type.id)
+        type_certificates = certificates_by_type[type_id]
         active_count = sum(1 for item in type_certificates if item.status in ACTIVE_COVERAGE_STATUSES)
         expiring_count = sum(1 for item in type_certificates if item.status == CertificateStatus.EXPIRING)
         expired_count = sum(1 for item in type_certificates if item.status == CertificateStatus.EXPIRED)
-        covered_for_type = {
-            item.employee_id
-            for item in type_certificates
-            if item.status in ACTIVE_COVERAGE_STATUSES and item.employee_id in active_employee_ids
-        }
-        missing_employee_count = max(len(active_employee_ids - covered_for_type), 0) if is_required else 0
-        risk_count = expiring_count + expired_count + missing_employee_count
+        risk_count = expiring_count + expired_count
         certificate_type_risk_rows.append(
             # `target_path` keeps the legacy certificate-risk drill-down. The
-            # typed target paths below explain each number precisely, including
-            # missing employees that do not have a certificate row yet.
+            # typed target paths below explain each number precisely.
             CertificateTypeRiskRow(
                 certificate_type_id=str(certificate_type.id),
                 certificate_type_name=certificate_type.name,
-                is_required=is_required,
                 active_count=active_count,
                 expiring_count=expiring_count,
                 expired_count=expired_count,
-                missing_employee_count=missing_employee_count,
                 risk_count=risk_count,
-                target_path="/certificates?"
-                + urlencode({"certificate_type_id": str(certificate_type.id), "status_group": "risk"}),
-                active_target_path="/certificates?"
-                + urlencode({"certificate_type_id": str(certificate_type.id), "status_group": "current"}),
-                expiring_target_path="/certificates?"
-                + urlencode(
-                    {
-                        "certificate_type_id": str(certificate_type.id),
-                        "status": CertificateStatus.EXPIRING.value,
-                    }
+                target_path=_certificates_path({"certificate_type_id": type_id, "status_group": "risk"}),
+                active_target_path=_certificates_path({"certificate_type_id": type_id, "status_group": "current"}),
+                expiring_target_path=_certificates_path(
+                    {"certificate_type_id": type_id, "status": CertificateStatus.EXPIRING.value}
                 ),
-                expired_target_path="/certificates?"
-                + urlencode(
-                    {
-                        "certificate_type_id": str(certificate_type.id),
-                        "status": CertificateStatus.EXPIRED.value,
-                    }
-                ),
-                missing_employee_target_path="/employees?"
-                + urlencode(
-                    {
-                        "employment_status": EmploymentStatus.ACTIVE.value,
-                        "missing_certificate_type_id": str(certificate_type.id),
-                    }
+                expired_target_path=_certificates_path(
+                    {"certificate_type_id": type_id, "status": CertificateStatus.EXPIRED.value}
                 ),
             )
         )
 
     expiry_month_counts: dict[str, int] = defaultdict(int)
-    for certificate in certificates:
+    for certificate in on_roll_certificates:
         if certificate.status in RISK_STATUSES and isinstance(certificate.valid_to, date):
             expiry_month_counts[certificate.valid_to.strftime("%Y-%m")] += 1
 
@@ -147,8 +132,7 @@ def build_certificate_coverage_report(
             ReportChartRow(
                 category=month,
                 count=count,
-                target_path="/certificates?"
-                + urlencode(
+                target_path=_certificates_path(
                     {
                         "status_group": "risk",
                         "valid_to_from": _month_range(month)[0],
@@ -173,15 +157,13 @@ def build_certificate_coverage_report_csv(report: CertificateCoverageReportRead)
     for row in report.department_rows:
         writer.writerow([row.department, row.employee_count, row.covered_employee_count, row.coverage])
     writer.writerow([])
-    writer.writerow(["证书类型", "是否必备", "有效数", "即将到期", "已过期", "缺失员工数", "风险合计"])
+    writer.writerow(["证书类型", "有效数", "即将到期", "已过期", "风险合计"])
     for row in report.certificate_type_risk_rows:
         writer.writerow([
             row.certificate_type_name,
-            "是" if row.is_required else "否",
             row.active_count,
             row.expiring_count,
             row.expired_count,
-            row.missing_employee_count,
             row.risk_count,
         ])
     writer.writerow([])
@@ -202,12 +184,16 @@ def _load_certificate_coverage_report(db: Session) -> CertificateCoverageReportR
     )
 
 
-@router.get("/certificate-coverage", response_model=CertificateCoverageReportRead)
+@router.get(
+    "/certificate-coverage",
+    response_model=CertificateCoverageReportRead,
+    dependencies=_VIEW_COLLECTION,
+)
 def get_certificate_coverage_report(db: Session = Depends(get_db)) -> CertificateCoverageReportRead:
     return _load_certificate_coverage_report(db)
 
 
-@router.get("/certificate-coverage/export.csv")
+@router.get("/certificate-coverage/export.csv", dependencies=_MANAGE_COLLECTION)
 def export_certificate_coverage_report_csv(db: Session = Depends(get_db)) -> Response:
     return Response(
         content=build_certificate_coverage_report_csv(_load_certificate_coverage_report(db)),

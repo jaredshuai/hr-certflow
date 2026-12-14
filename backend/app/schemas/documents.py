@@ -58,6 +58,8 @@ class CertificateDocumentRead(ORMModel):
     failure_reason: str | None
     created_at: datetime
     updated_at: datetime
+    # 仅在确认上传时返回：内容（sha256）相同的其它未归档原件，用于提示重复上传。
+    duplicate_document_ids: list[UUID] = Field(default_factory=list)
 
 
 class CertificateDocumentPageRead(BaseModel):
@@ -117,14 +119,12 @@ class ReviewApproveItem(BaseModel):
 
 class ReviewApproveCreate(BaseModel):
     certificates: list[ReviewApproveItem] = Field(min_length=1)
-    reviewed_by: str = Field(min_length=1, max_length=128)
     notes: str | None = None
     expected_updated_at: datetime
 
 
 class ReviewRejectCreate(BaseModel):
     status: ReviewStatus = ReviewStatus.REJECTED
-    reviewed_by: str = Field(min_length=1, max_length=128)
     notes: str | None = None
     expected_updated_at: datetime
 

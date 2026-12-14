@@ -11,7 +11,8 @@ from fastapi.responses import Response
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session, selectinload
 
-from app.api.deps import RequestContext, audit_context_kwargs, get_request_context
+from app.api.access import certificate_collection, certificate_item, require_permission
+from app.api.deps import RequestContext, audit_context_kwargs, get_current_operator, get_request_context
 from app.db.session import get_db
 from app.domain.enums import CertificateStatus
 from app.models import (
@@ -40,13 +41,26 @@ from app.schemas.certificates import (
 from app.schemas.employees import EmployeeRead
 from app.services.audit import record_audit
 from app.services.certificates import (
+    CLOSED_REASON_CERTIFICATE_ARCHIVED,
+    CLOSED_REASON_VALID_TO_CHANGED,
+    close_open_reminder_tasks,
+    final_certificate_status,
     is_current_certificate_status,
+    needs_expiry_follow_up,
+    on_roll_employee_ids,
     replace_active_certificates,
+    resolve_certificate_status,
     validate_certificate_business_rules,
     validate_certificate_dates,
 )
 
 router = APIRouter()
+
+# #33 第 3 步 PEP（jxccs-access 启用时生效，未启用时为空操作）：读 certificate.view、写 certificate.manage。
+_VIEW_COLLECTION = [Depends(require_permission("certificate.view", certificate_collection))]
+_VIEW_ITEM = [Depends(require_permission("certificate.view", certificate_item))]
+_MANAGE_COLLECTION = [Depends(require_permission("certificate.manage", certificate_collection))]
+_MANAGE_ITEM = [Depends(require_permission("certificate.manage", certificate_item))]
 
 
 def _certificate_statement(
@@ -61,8 +75,11 @@ def _certificate_statement(
     status_group: str | None = None,
     valid_to_from: date | None = None,
     valid_to_to: date | None = None,
+    on_roll: bool | None = None,
 ):
     statement = select(EmployeeCertificate)
+    if on_roll:
+        statement = statement.where(EmployeeCertificate.employee_id.in_(on_roll_employee_ids()))
     if keyword:
         like = f"%{keyword.strip()}%"
         statement = statement.where(
@@ -163,7 +180,7 @@ def _load_certificate_export_labels(
     return employee_names, certificate_type_names
 
 
-@router.get("", response_model=list[EmployeeCertificateRead])
+@router.get("", response_model=list[EmployeeCertificateRead], dependencies=_VIEW_COLLECTION)
 def list_employee_certificates(
     db: Session = Depends(get_db),
     limit: int = 100,
@@ -178,7 +195,7 @@ def list_employee_certificates(
     return list(db.scalars(statement).all())
 
 
-@router.get("/page", response_model=EmployeeCertificatePageRead)
+@router.get("/page", response_model=EmployeeCertificatePageRead, dependencies=_VIEW_COLLECTION)
 def page_employee_certificates(
     db: Session = Depends(get_db),
     current: int = 1,
@@ -193,6 +210,7 @@ def page_employee_certificates(
     status_group: str | None = None,
     valid_to_from: date | None = None,
     valid_to_to: date | None = None,
+    on_roll: bool | None = None,
 ) -> EmployeeCertificatePageRead:
     current = max(current, 1)
     page_size = min(max(page_size, 1), 200)
@@ -207,6 +225,7 @@ def page_employee_certificates(
         status_group=status_group,
         valid_to_from=valid_to_from,
         valid_to_to=valid_to_to,
+        on_roll=on_roll,
     )
     total = int(db.scalar(select(func.count()).select_from(filtered.subquery())) or 0)
     rows = db.scalars(
@@ -215,7 +234,7 @@ def page_employee_certificates(
     return EmployeeCertificatePageRead(data=[EmployeeCertificateRead.model_validate(row) for row in rows], total=total)
 
 
-@router.get("/export.csv")
+@router.get("/export.csv", dependencies=_VIEW_COLLECTION)
 def export_employee_certificates_csv(
     db: Session = Depends(get_db),
     keyword: str | None = None,
@@ -228,6 +247,7 @@ def export_employee_certificates_csv(
     status_group: str | None = None,
     valid_to_from: date | None = None,
     valid_to_to: date | None = None,
+    on_roll: bool | None = None,
 ) -> Response:
     rows = db.scalars(
         _certificate_statement(
@@ -241,6 +261,7 @@ def export_employee_certificates_csv(
             status_group=status_group,
             valid_to_from=valid_to_from,
             valid_to_to=valid_to_to,
+            on_roll=on_roll,
         ).order_by(EmployeeCertificate.created_at.desc())
     ).all()
     employee_names, certificate_type_names = _load_certificate_export_labels(db, rows)
@@ -281,7 +302,9 @@ def _load_certificate_trace_audit_logs(db: Session, certificate: EmployeeCertifi
     return sorted(logs_by_id.values(), key=lambda log: log.created_at, reverse=True)[:100]
 
 
-@router.get("/{certificate_id}/trace", response_model=EmployeeCertificateTraceRead)
+@router.get(
+    "/{certificate_id}/trace", response_model=EmployeeCertificateTraceRead, dependencies=_VIEW_ITEM
+)
 def get_employee_certificate_trace(
     certificate_id: UUID,
     db: Session = Depends(get_db),
@@ -428,16 +451,28 @@ def get_employee_certificate_trace(
     )
 
 
-@router.post("", response_model=EmployeeCertificateRead, status_code=status.HTTP_201_CREATED)
+@router.post(
+    "",
+    response_model=EmployeeCertificateRead,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=_MANAGE_COLLECTION,
+)
 def create_employee_certificate(
     payload: EmployeeCertificateCreate,
     db: Session = Depends(get_db),
     request_context: RequestContext | None = Depends(get_request_context),
+    operator: str = Depends(get_current_operator),
 ) -> EmployeeCertificate:
-    target_status = payload.status
     validate_certificate_dates(
         issue_date=payload.issue_date,
         valid_from=payload.valid_from,
+        valid_to=payload.valid_to,
+    )
+    _assert_manual_status_allowed(payload.status, None)
+    target_status = resolve_certificate_status(
+        db,
+        payload.status,
+        certificate_type_id=payload.certificate_type_id,
         valid_to=payload.valid_to,
     )
     validate_certificate_business_rules(
@@ -451,16 +486,24 @@ def create_employee_certificate(
     now = datetime.now(UTC)
     certificate_status = CertificateStatus.DRAFT if is_current_certificate_status(target_status) else target_status
     certificate = EmployeeCertificate(
-        **payload.model_dump(exclude={"confirmed_by", "status"}),
+        **payload.model_dump(exclude={"status"}),
         status=certificate_status,
-        confirmed_by=payload.confirmed_by,
-        confirmed_at=now if payload.confirmed_by else None,
+        # 手工录入即由当前操作人确认；确认人不从请求体接收。
+        confirmed_by=operator,
+        confirmed_at=now,
     )
     db.add(certificate)
     db.flush()
-    replaced_certificates = replace_active_certificates(db, certificate, now=now, target_status=target_status)
-    if certificate.status != target_status:
-        certificate.status = target_status
+    replaced_certificates = replace_active_certificates(
+        db,
+        certificate,
+        now=now,
+        target_status=target_status,
+        audit=audit_context_kwargs(request_context),
+    )
+    final_status = final_certificate_status(certificate, target_status)
+    if certificate.status != final_status:
+        certificate.status = final_status
         db.flush()
     record_audit(
         db,
@@ -469,6 +512,8 @@ def create_employee_certificate(
         resource_id=str(certificate.id),
         after={
             **payload.model_dump(mode="json"),
+            "source": "manual",
+            "status": certificate.status.value,
             "replaced_certificate_ids": [str(item.id) for item in replaced_certificates],
         },
         **audit_context_kwargs(request_context),
@@ -478,7 +523,50 @@ def create_employee_certificate(
     return certificate
 
 
-@router.patch("/{certificate_id}", response_model=EmployeeCertificateRead)
+# 手工维护只能登记生效（由有效期推导）或归档；草稿/待复核属于复核流程，已替换只能由新记录产生。
+_MANUAL_FORBIDDEN_STATUSES = {
+    CertificateStatus.DRAFT,
+    CertificateStatus.PENDING_REVIEW,
+    CertificateStatus.REPLACED,
+}
+
+
+def _assert_manual_status_allowed(requested: CertificateStatus | None, current: CertificateStatus | None) -> None:
+    if current == CertificateStatus.REPLACED:
+        if requested not in (None, CertificateStatus.REPLACED):
+            raise HTTPException(status_code=409, detail="已替换的持证记录不能改为其它状态，请以新持证记录接替")
+        return
+    if requested in _MANUAL_FORBIDDEN_STATUSES:
+        raise HTTPException(status_code=400, detail="手工维护只能设置为生效或已归档")
+
+
+def _close_reminder_tasks_after_update(
+    db: Session,
+    certificate: EmployeeCertificate,
+    *,
+    original_valid_to: date | None,
+    now: datetime,
+    audit: dict,
+) -> None:
+    if not needs_expiry_follow_up(certificate.status):
+        close_open_reminder_tasks(
+            db,
+            [certificate.id],
+            now=now,
+            reason=CLOSED_REASON_CERTIFICATE_ARCHIVED,
+            audit=audit,
+        )
+    elif certificate.valid_to != original_valid_to:
+        close_open_reminder_tasks(
+            db,
+            [certificate.id],
+            now=now,
+            reason=CLOSED_REASON_VALID_TO_CHANGED,
+            audit=audit,
+        )
+
+
+@router.patch("/{certificate_id}", response_model=EmployeeCertificateRead, dependencies=_MANAGE_ITEM)
 def update_employee_certificate(
     certificate_id: UUID,
     payload: EmployeeCertificateUpdate,
@@ -494,7 +582,14 @@ def update_employee_certificate(
     valid_from = update_data.get("valid_from", certificate.valid_from)
     valid_to = update_data.get("valid_to", certificate.valid_to)
     validate_certificate_dates(issue_date=issue_date, valid_from=valid_from, valid_to=valid_to)
-    target_status = update_data.get("status", certificate.status)
+    requested_status = update_data.pop("status", None)
+    _assert_manual_status_allowed(requested_status, certificate.status)
+    target_status = resolve_certificate_status(
+        db,
+        requested_status or certificate.status,
+        certificate_type_id=update_data.get("certificate_type_id", certificate.certificate_type_id),
+        valid_to=valid_to,
+    )
     validate_certificate_business_rules(
         db,
         employee_id=update_data.get("employee_id", certificate.employee_id),
@@ -506,9 +601,9 @@ def update_employee_certificate(
     )
 
     before = EmployeeCertificateRead.model_validate(certificate).model_dump(mode="json")
-    target_status = update_data.pop("status", certificate.status)
     needs_current_replacement = is_current_certificate_status(target_status)
     original_status = certificate.status
+    original_valid_to = certificate.valid_to
     if needs_current_replacement and is_current_certificate_status(certificate.status):
         certificate.status = CertificateStatus.DRAFT
         db.flush()
@@ -517,13 +612,25 @@ def update_employee_certificate(
         setattr(certificate, field, value)
 
     now = datetime.now(UTC)
-    if "confirmed_by" in update_data:
-        certificate.confirmed_at = now if update_data["confirmed_by"] else None
-    replaced_certificates = replace_active_certificates(db, certificate, now=now, target_status=target_status)
-    if certificate.status != target_status:
-        certificate.status = target_status
-    if certificate.status != original_status or update_data or "confirmed_by" in update_data:
+    replaced_certificates = replace_active_certificates(
+        db,
+        certificate,
+        now=now,
+        target_status=target_status,
+        audit=audit_context_kwargs(request_context),
+    )
+    final_status = final_certificate_status(certificate, target_status)
+    if certificate.status != final_status:
+        certificate.status = final_status
+    if certificate.status != original_status or update_data:
         db.flush()
+    _close_reminder_tasks_after_update(
+        db,
+        certificate,
+        original_valid_to=original_valid_to,
+        now=now,
+        audit=audit_context_kwargs(request_context),
+    )
     record_audit(
         db,
         action="employee_certificate.update",
@@ -532,6 +639,7 @@ def update_employee_certificate(
         before=before,
         after={
             **payload.model_dump(exclude_unset=True, mode="json"),
+            "status": certificate.status.value,
             "replaced_certificate_ids": [str(item.id) for item in replaced_certificates],
         },
         **audit_context_kwargs(request_context),

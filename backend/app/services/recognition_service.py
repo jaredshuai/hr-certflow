@@ -17,8 +17,9 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
 import httpx
@@ -26,11 +27,19 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings, get_settings
+from app.core.telemetry import business_span
 from app.domain.enums import DocumentStatus, ReviewStatus
 from app.models import AiExtractionResult, CertificateDocument, ReviewTask
 from app.services.audit import record_audit
+from app.services.certificates import SCHEDULER_ACTOR_SOURCE, SYSTEM_ACTOR_NAME
 from app.services.dify import DifyClient, DifyExtractionRequest, normalize_dify_outputs
 from app.services.storage import ObjectStorage
+
+logger = logging.getLogger(__name__)
+
+# S-07：识别链路的原始异常（Dify/存储的内网细节）只进服务端日志；
+# failure_reason 对外仅保留统一提示，门禁文案除外（自身面向用户）。
+RECOGNITION_FAILED_REASON = "证书识别失败，请重新识别或联系管理员"
 
 # 可识别的文档状态（重新识别 PENDING_REVIEW 是既有能力:关旧任务建新任务）
 _RECOGNIZABLE_STATUSES = {
@@ -131,11 +140,6 @@ def _close_open_review_tasks(
             "replaced_by_ai_result_id": str(replaced_by_ai_result_id),
         }
     return list(open_tasks)
-
-
-def _failure_reason(exc: Exception) -> str:
-    message = str(exc).splitlines()[0] if str(exc) else exc.__class__.__name__
-    return f"{exc.__class__.__name__}: {message}"[:500]
 
 
 def _assert_recognizable(document: CertificateDocument) -> None:
@@ -239,6 +243,30 @@ def run_recognition(
     """执行完整识别管线。
 
     7 步:取文档→校验→设 PARSING→Dify 抽取→snapshot+持久化→关旧任务/建新任务→设 PENDING_REVIEW+审计+commit。
+    """
+    with business_span(
+        "recognition.run", {"workflow.name": "certificate-extraction"}
+    ):
+        return _run_recognition_impl(
+            db,
+            document_id=document_id,
+            user=user,
+            context=context,
+            settings=settings,
+        )
+
+
+def _run_recognition_impl(
+    db: Session,
+    *,
+    document_id: UUID,
+    user: str,
+    context: RecognitionContext,
+    settings: Settings | None = None,
+) -> RecognitionResult:
+    """执行完整识别管线（实现）。
+
+    7 步:取文档→校验→设 PARSING→Dify 抽取→snapshot+持久化→关旧任务/建新任务→设 PENDING_REVIEW+审计+commit。
 
     Raises:
         RecognitionDocumentNotFoundError  文档不存在
@@ -286,12 +314,12 @@ def run_recognition(
     except Exception as exc:
         # 非网络异常 → 领域异常
         # 注意:httpx.HTTPError 不会被这里捕获,会原样向外抛供 Celery 重试
+        logger.exception("Recognition extraction failed for document %s", document_id)
         db.rollback()
         document = db.get(CertificateDocument, document_id)
         if document:
-            reason = _failure_reason(exc)
-            _mark_failed(db, document=document, reason=reason, user=user, context=context)
-        raise RecognitionExtractionError(_failure_reason(exc)) from exc
+            _mark_failed(db, document=document, reason=RECOGNITION_FAILED_REASON, user=user, context=context)
+        raise RecognitionExtractionError(RECOGNITION_FAILED_REASON) from exc
 
     result = AiExtractionResult(
         document_id=document.id,
@@ -340,3 +368,37 @@ def run_recognition(
         raw_response_key=raw_response_key,
         closed_review_task_ids=[str(task.id) for task in closed_tasks],
     )
+
+
+def is_parsing_stale(document: CertificateDocument, *, now: datetime, timeout_minutes: int) -> bool:
+    return document.status == DocumentStatus.PARSING and document.updated_at <= now - timedelta(
+        minutes=timeout_minutes
+    )
+
+
+def fail_stale_parsing_documents(db: Session, *, now: datetime | None = None, timeout_minutes: int) -> int:
+    """把长时间停在识别中的原件标为失败（worker 丢失、重试耗尽等），HR 可在原件页重新识别。"""
+    current = now or datetime.now(UTC)
+    documents = db.scalars(
+        select(CertificateDocument)
+        .where(
+            CertificateDocument.status == DocumentStatus.PARSING,
+            CertificateDocument.updated_at <= current - timedelta(minutes=timeout_minutes),
+        )
+        .with_for_update(skip_locked=True)
+    ).all()
+    for document in documents:
+        reason = f"识别超时：超过 {timeout_minutes} 分钟未完成，请重新识别"
+        document.status = DocumentStatus.FAILED
+        document.failure_reason = reason
+        record_audit(
+            db,
+            action="certificate_document.recognize.timeout",
+            resource_type="certificate_document",
+            resource_id=str(document.id),
+            before={"status": DocumentStatus.PARSING.value},
+            after={"status": DocumentStatus.FAILED.value, "failure_reason": reason},
+            actor_name=SYSTEM_ACTOR_NAME,
+            actor_source=SCHEDULER_ACTOR_SOURCE,
+        )
+    return len(documents)

@@ -1,22 +1,21 @@
 from __future__ import annotations
 
 import csv
-from datetime import datetime
+import logging
+from datetime import UTC, datetime
 from io import StringIO
-from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.responses import Response
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
+from app.api.access import certificate_collection, certificate_document_item, require_permission
 from app.api.deps import (
     RequestContext,
-    audit_actor_name,
     audit_context_kwargs,
-    audit_ip_address,
-    audit_request_id,
+    get_current_operator,
     get_request_context,
 )
 from app.core.config import get_settings
@@ -37,14 +36,31 @@ from app.schemas.documents import (
     UploadIntentRead,
 )
 from app.services.audit import record_audit
+from app.services.recognition_service import is_parsing_stale
 from app.services.storage import ObjectStorage
 
 router = APIRouter()
 
+logger = logging.getLogger(__name__)
+
+# S-07：boto3/httpx 的异常文本常带内网 endpoint、bucket、key 甚至签名 URL 片段，
+# 只进服务端日志；failure_reason 对外仅保留业务校验文案或统一提示。
+_UPLOAD_CONFIRM_FAILED_REASON = "上传确认失败，请稍后重试或联系管理员"
+
+
+class UploadValidationError(ValueError):
+    """上传确认的业务校验失败（大小/类型不一致）；文案面向用户，可落 failure_reason 并回显。
+
+    存储层同样可能抛 ``ValueError``（含 endpoint/bucket/key 细节），所以对外文案只认这个子类。
+    """
+
 
 def _failure_reason(exc: Exception) -> str:
-    message = str(exc).splitlines()[0] if str(exc) else exc.__class__.__name__
-    return f"{exc.__class__.__name__}: {message}"[:500]
+    """供 failure_reason 落库与回显：业务校验文案直接用，其余只给统一提示。"""
+    if isinstance(exc, UploadValidationError):
+        message = str(exc).splitlines()[0] if str(exc) else exc.__class__.__name__
+        return message[:500]
+    return _UPLOAD_CONFIRM_FAILED_REASON
 
 
 def _normalize_content_type(value: str | None) -> str | None:
@@ -58,12 +74,14 @@ def _validate_uploaded_object(
     content_type: str | None,
 ) -> None:
     if document.file_size is not None and content_length != document.file_size:
-        raise ValueError(f"上传对象大小不一致：期望 {document.file_size} 字节，实际 {content_length} 字节")
+        raise UploadValidationError(
+            f"上传对象大小不一致：期望 {document.file_size} 字节，实际 {content_length} 字节"
+        )
 
     normalized_content_type = _normalize_content_type(content_type or document.content_type)
     if normalized_content_type not in ALLOWED_UPLOAD_CONTENT_TYPES:
         allowed = ", ".join(sorted(ALLOWED_UPLOAD_CONTENT_TYPES))
-        raise ValueError(f"上传对象类型必须是: {allowed}")
+        raise UploadValidationError(f"上传对象类型必须是: {allowed}")
 
 
 def _document_statement(
@@ -142,7 +160,11 @@ def _load_document_trace_audit_logs(
     return load_audit_logs_for_resources(db, resource_ids)
 
 
-@router.get("", response_model=list[CertificateDocumentRead])
+@router.get(
+    "",
+    response_model=list[CertificateDocumentRead],
+    dependencies=[Depends(require_permission("certificate.manage", certificate_collection))],
+)
 def list_documents(
     db: Session = Depends(get_db),
     limit: int = 100,
@@ -157,7 +179,11 @@ def list_documents(
     return list(db.scalars(statement).all())
 
 
-@router.get("/page", response_model=CertificateDocumentPageRead)
+@router.get(
+    "/page",
+    response_model=CertificateDocumentPageRead,
+    dependencies=[Depends(require_permission("certificate.manage", certificate_collection))],
+)
 def page_documents(
     db: Session = Depends(get_db),
     current: int = 1,
@@ -184,7 +210,10 @@ def page_documents(
     return CertificateDocumentPageRead(data=[CertificateDocumentRead.model_validate(row) for row in rows], total=total)
 
 
-@router.get("/export.csv")
+@router.get(
+    "/export.csv",
+    dependencies=[Depends(require_permission("certificate.manage", certificate_collection))],
+)
 def export_documents_csv(
     db: Session = Depends(get_db),
     keyword: str | None = None,
@@ -211,7 +240,11 @@ def export_documents_csv(
     )
 
 
-@router.get("/{document_id}/trace", response_model=CertificateDocumentTraceRead)
+@router.get(
+    "/{document_id}/trace",
+    response_model=CertificateDocumentTraceRead,
+    dependencies=[Depends(require_permission("certificate.manage", certificate_document_item))],
+)
 def get_certificate_document_trace(
     document_id: UUID,
     db: Session = Depends(get_db),
@@ -270,7 +303,12 @@ def get_certificate_document_trace(
     )
 
 
-@router.post("/upload-intents", response_model=UploadIntentRead, status_code=status.HTTP_201_CREATED)
+@router.post(
+    "/upload-intents",
+    response_model=UploadIntentRead,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_permission("certificate.manage", certificate_collection))],
+)
 def create_upload_intent(
     payload: UploadIntentCreate,
     db: Session = Depends(get_db),
@@ -316,12 +354,33 @@ def create_upload_intent(
     )
 
 
-@router.post("/{document_id}/confirm-upload", response_model=CertificateDocumentRead)
+def _document_read_with_duplicates(db: Session, document: CertificateDocument) -> CertificateDocumentRead:
+    duplicate_ids: list[UUID] = []
+    if document.sha256:
+        duplicate_ids = list(
+            db.scalars(
+                select(CertificateDocument.id).where(
+                    CertificateDocument.sha256 == document.sha256,
+                    CertificateDocument.id != document.id,
+                    CertificateDocument.status != DocumentStatus.ARCHIVED,
+                )
+            ).all()
+        )
+    return CertificateDocumentRead.model_validate(document).model_copy(
+        update={"duplicate_document_ids": duplicate_ids}
+    )
+
+
+@router.post(
+    "/{document_id}/confirm-upload",
+    response_model=CertificateDocumentRead,
+    dependencies=[Depends(require_permission("certificate.manage", certificate_document_item))],
+)
 def confirm_document_upload(
     document_id: UUID,
     db: Session = Depends(get_db),
     request_context: RequestContext | None = Depends(get_request_context),
-) -> CertificateDocument:
+) -> CertificateDocumentRead:
     document = db.get(CertificateDocument, document_id)
     if not document:
         raise HTTPException(status_code=404, detail="Document not found")
@@ -330,7 +389,7 @@ def confirm_document_upload(
     if document.status == DocumentStatus.ARCHIVED:
         raise HTTPException(status_code=409, detail="Document is archived")
     if document.status == DocumentStatus.UPLOADED and document.sha256:
-        return document
+        return _document_read_with_duplicates(db, document)
 
     settings = get_settings()
     storage = ObjectStorage(settings)
@@ -344,6 +403,9 @@ def confirm_document_upload(
         sha256 = storage.calculate_sha256(bucket=document.storage_bucket, key=document.storage_key)
     except Exception as exc:
         reason = _failure_reason(exc)
+        if not isinstance(exc, UploadValidationError):
+            # 原始异常（含内网细节，包括存储层抛的 ValueError）仅进服务端日志，不落 failure_reason。
+            logger.exception("Upload confirmation failed for document %s", document_id)
         document.status = DocumentStatus.FAILED
         document.failure_reason = reason
         record_audit(
@@ -382,19 +444,20 @@ def confirm_document_upload(
     )
     db.commit()
     db.refresh(document)
-    return document
+    return _document_read_with_duplicates(db, document)
 
 
 @router.post(
     "/{document_id}/recognize-async",
     response_model=RecognitionDispatchRead,
     status_code=status.HTTP_202_ACCEPTED,
+    dependencies=[Depends(require_permission("certificate.manage", certificate_document_item))],
 )
 def recognize_document_async(
     document_id: UUID,
-    user: Annotated[str, Query(min_length=1, max_length=128)],
     db: Session = Depends(get_db),
     request_context: RequestContext | None = Depends(get_request_context),
+    user: str = Depends(get_current_operator),
 ) -> RecognitionDispatchRead:
     document = db.get(CertificateDocument, document_id)
     if not document:
@@ -405,6 +468,11 @@ def recognize_document_async(
         raise HTTPException(status_code=409, detail="Document upload is not confirmed")
     if document.status in {DocumentStatus.CONFIRMED, DocumentStatus.ARCHIVED}:
         raise HTTPException(status_code=409, detail="Document is already closed")
+    timeout_minutes = get_settings().recognition_parsing_timeout_minutes
+    if document.status == DocumentStatus.PARSING and not is_parsing_stale(
+        document, now=datetime.now(UTC), timeout_minutes=timeout_minutes
+    ):
+        raise HTTPException(status_code=409, detail="原件正在识别中，请稍后查看结果")
 
     document.status = DocumentStatus.PARSING
     record_audit(
@@ -413,9 +481,7 @@ def recognize_document_async(
         resource_type="certificate_document",
         resource_id=str(document.id),
         after={"status": DocumentStatus.PARSING.value, "user": user},
-        actor_name=audit_actor_name(request_context, user),
-        request_id=audit_request_id(request_context),
-        ip_address=audit_ip_address(request_context),
+        **audit_context_kwargs(request_context),
     )
     db.commit()
 
@@ -430,7 +496,11 @@ def recognize_document_async(
     )
 
 
-@router.get("/{document_id}/recognition-status", response_model=RecognitionStatusRead)
+@router.get(
+    "/{document_id}/recognition-status",
+    response_model=RecognitionStatusRead,
+    dependencies=[Depends(require_permission("certificate.manage", certificate_document_item))],
+)
 def get_recognition_status(
     document_id: UUID,
     db: Session = Depends(get_db),

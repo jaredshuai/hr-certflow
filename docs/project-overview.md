@@ -100,7 +100,6 @@ erDiagram
         string name UK
         string issuing_authority
         int default_validity_months
-        bool is_required "是否必备证书"
         bool force_manual_review "强制人工复核"
         string description
     }
@@ -117,7 +116,7 @@ erDiagram
         date valid_from
         date valid_to
         date review_date
-        enum status "DRAFT/PENDING_REVIEW/ACTIVE/EXPIRING/EXPIRED/RENEWED/REPLACED/ARCHIVED"
+        enum status "DRAFT/PENDING_REVIEW/ACTIVE/EXPIRING/EXPIRED/REPLACED/ARCHIVED"
         string confirmed_by
         datetime confirmed_at
     }

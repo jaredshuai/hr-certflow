@@ -1,3 +1,4 @@
+{{- include "hr-certflow.otel.validate" . -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -18,6 +19,13 @@ spec:
       app.kubernetes.io/component: api
   template:
     metadata:
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        {{- if .Values.metrics.enabled }}
+        prometheus.io/scrape: "true"
+        prometheus.io/path: /_internal/metrics
+        prometheus.io/port: {{ .Values.api.port | quote }}
+        {{- end }}
       labels:
         {{- include "hr-certflow.selectorLabels" . | nindent 8 }}
         app.kubernetes.io/component: api
@@ -38,6 +46,15 @@ spec:
                 name: {{ include "hr-certflow.fullname" . }}-config
             - secretRef:
                 name: {{ .Values.runtimeSecretName }}
+          {{- if or .Values.metrics.enabled .Values.otel.enabled }}
+          env:
+            {{- if .Values.metrics.enabled }}
+            {{- include "hr-certflow.metrics.env" . | nindent 12 }}
+            {{- end }}
+            {{- if .Values.otel.enabled }}
+            {{- include "hr-certflow.otel.env" (dict "root" . "serviceName" .Values.otel.apiServiceName) | nindent 12 }}
+            {{- end }}
+          {{- end }}
           readinessProbe:
             httpGet:
               path: {{ .Values.api.probes.path | default "/_internal/healthz" }}

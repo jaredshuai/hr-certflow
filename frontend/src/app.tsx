@@ -4,12 +4,27 @@ import { App as AntdApp, ConfigProvider } from 'antd';
 import zhCN from 'antd/locale/zh_CN';
 import type { ThemeConfig } from 'antd';
 import 'dayjs/locale/zh-cn';
-import type { ReactNode } from 'react';
+import { useEffect, type ReactNode } from 'react';
 
+import { AuthGate } from '@/components/AuthGate';
 import { CurrentOperator } from '@/components/CurrentOperator';
-import { setMessageInstance } from '@/utils/messageApi';
-import { buildRequestId, encodeOperatorHeader } from '@/utils/operatorContext';
+import { ErrorBoundary } from '@/components/ErrorBoundary';
 import { actorProvider } from '@/utils/actorProvider';
+import { isAuthError } from '@/utils/apiErrors';
+import { installAutofillGuard } from '@/utils/autofillGuard';
+import { initFeedbackWidgetRuntime, recordResponseTrace } from '@/utils/feedbackWidget';
+import { initGlitchtip } from '@/utils/glitchtip';
+import { resolveAppBase } from '@/utils/loginRedirect';
+import { setMessageInstance } from '@/utils/messageApi';
+import { buildRequestHeaders, buildRequestId } from '@/utils/requestHeaders';
+
+// 错误监控在应用渲染前最早期接线：glitchtip-config.js 已先于主 bundle 执行，
+// 这里有 DSN 才初始化，未注入的环境完全静默、零副作用（Item #51）。
+initGlitchtip();
+
+// 反馈小组件运行时挂载（Item #137）：feedback-config.js 与监控配置同一套注入机制，
+// 地址为空时零 DOM/零请求；启用时插入独立 script 并暴露只读排障上下文。
+initFeedbackWidgetRuntime();
 
 const appTheme: ThemeConfig = {
   cssVar: true as any,
@@ -72,26 +87,25 @@ function resolveApiBasePath(): string {
     return '/api/v1';
   }
 
-  const match = window.location.pathname.match(/^\/(hr-certflow(?:-dev|-release)?)(\/|$)/);
-  if (!match) {
-    return '/api/v1';
-  }
-
-  return `/${match[1]}/api/v1`;
+  const appBase = resolveAppBase(window.location.pathname);
+  return appBase ? `${appBase}/api/v1` : '/api/v1';
 }
 
 export const request: RequestConfig = {
   baseURL: resolveApiBasePath(),
   timeout: 30000,
   requestInterceptors: [
-    (config: any) => {
-      const actor = actorProvider.getCurrent();
-      const headers = {
-        ...(config.headers || {}),
-        'X-Request-ID': buildRequestId(),
-        ...(actor ? { 'X-HR-Actor': encodeOperatorHeader(actor.name), 'X-HR-Actor-Source': actor.source } : {}),
-      };
-      return { ...config, headers };
+    (config: any) => ({
+      ...config,
+      headers: buildRequestHeaders(config.headers, buildRequestId(), config.method),
+    }),
+  ],
+  responseInterceptors: [
+    // 反馈组件启用时顺手记一条轻量排障记录（path/status/traceId/时间），
+    // 只读响应头与 URL，绝不读取响应体；未启用时是 no-op（Item #137）。
+    (response: any) => {
+      recordResponseTrace(response);
+      return response;
     },
   ],
   errorConfig: {
@@ -100,6 +114,19 @@ export const request: RequestConfig = {
       error.name = 'BizError';
       error.info = response;
       throw error;
+    },
+    // 401/会话失效不弹业务错误：工作台等页面在鉴权完成前已不会挂载；这里再兜一层
+    // 会话中途过期（30 分钟空闲）的情况，统一交给 actorProvider 只跳一次登录。
+    // 非登录错误保持原契约：由具体页面的 catch 决定是否提示（umi 本身没有默认
+    // errorHandler，不配置时错误也只是 reject 给调用方），这里不重复弹 toast。
+    errorHandler: (error: unknown) => {
+      if (isAuthError(error)) {
+        actorProvider.handleAuthError(error);
+      }
+      // 失败响应同样进排障环（只读 status/headers/url），未启用时是 no-op。
+      if (error && typeof error === 'object' && 'response' in error) {
+        recordResponseTrace((error as { response?: unknown }).response);
+      }
     },
   },
 };
@@ -126,6 +153,9 @@ export const layout: RunTimeLayoutConfig = () => ({
     },
   },
   actionsRender: () => [<CurrentOperator key="current-operator" />],
+  // 全局鉴权闸门：/me 未返回前不挂载业务页面，避免工作台抢跑发请求并把 401
+  // 渲染成「数据加载失败」红框（Item #48）。
+  childrenRender: (children) => <AuthGate>{children}</AuthGate>,
 });
 
 function MessageInstaller() {
@@ -134,13 +164,24 @@ function MessageInstaller() {
   return null;
 }
 
+// 全局防密码管理器误触守卫（Item #130）：AntD <Select showSearch> 等组件内部
+// 渲染的搜索框容易被 Bitwarden / 1Password / LastPass 误判为账号框，弹出自动
+// 填充浮层遮挡下拉选项。守卫在根组件挂载、卸载时断开监听。
+function AutofillGuardInstaller() {
+  useEffect(() => installAutofillGuard(document), []);
+  return null;
+}
+
 export function rootContainer(container: ReactNode) {
   return (
-    <ConfigProvider locale={zhCN} theme={appTheme}>
-      <AntdApp>
-        <MessageInstaller />
-        <ProConfigProvider intl={zhCNIntl}>{container}</ProConfigProvider>
-      </AntdApp>
-    </ConfigProvider>
+    <ErrorBoundary>
+      <ConfigProvider locale={zhCN} theme={appTheme}>
+        <AntdApp>
+          <AutofillGuardInstaller />
+          <MessageInstaller />
+          <ProConfigProvider intl={zhCNIntl}>{container}</ProConfigProvider>
+        </AntdApp>
+      </ConfigProvider>
+    </ErrorBoundary>
   );
 }

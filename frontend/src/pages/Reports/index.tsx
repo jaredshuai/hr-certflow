@@ -12,10 +12,10 @@ import type {
   CertificateTypeRiskRow,
   ReportChartRow,
 } from '@/types/domain';
+import { apiErrorMessage, isAuthError } from '@/utils/apiErrors';
 import { downloadCsv } from '@/utils/download';
 import { emptyTableText } from '@/utils/emptyStates';
 import { useChartHeight } from '@/utils/useChartHeight';
-import { certificateTypeRequiredValueEnum } from '@/utils/displayLabels';
 import { message } from '@/utils/messageApi';
 
 const emptyReport: CertificateCoverageReport = {
@@ -65,9 +65,11 @@ export default function ReportsPage() {
           setReport(response);
         }
       } catch (error) {
+        // 401/会话失效由全局鉴权闸门与登录跳转接管，页面保持原数据，不闪红框。
+        if (isAuthError(error)) return;
         if (!cancelled) {
           setReport(emptyReport);
-          setLoadError(error instanceof Error ? error.message : '统计报表加载失败');
+          setLoadError(apiErrorMessage(error, '统计报表加载失败'));
         }
       } finally {
         if (!cancelled) {
@@ -87,7 +89,8 @@ export default function ReportsPage() {
       await downloadCsv('/reports/certificate-coverage/export.csv', {}, 'certificate-coverage-report.csv');
       message.success('统计报表已开始导出');
     } catch (error) {
-      message.error(error instanceof Error ? error.message : '统计报表导出失败');
+      if (isAuthError(error)) return;
+      message.error(apiErrorMessage(error, '统计报表导出失败'));
     }
   }
 
@@ -111,25 +114,12 @@ export default function ReportsPage() {
           count: row.expired_count,
           target_path: row.expired_target_path,
         },
-        {
-          category: `${row.certificate_type_name} / 缺失员工`,
-          count: row.missing_employee_count,
-          target_path: row.missing_employee_target_path,
-        },
       ]).filter((row) => row.count > 0),
     [report.certificate_type_risk_rows],
   );
 
   const riskColumns: ProColumns<CertificateTypeRiskRow>[] = [
     { title: '证书类型', dataIndex: 'certificate_type_name' },
-    {
-      title: '策略',
-      dataIndex: 'is_required',
-      width: 90,
-      valueType: 'select',
-      valueEnum: certificateTypeRequiredValueEnum,
-      renderText: (val: boolean) => String(val),
-    },
     {
       title: '有效数',
       dataIndex: 'active_count',
@@ -160,22 +150,6 @@ export default function ReportsPage() {
       render: (_, record) => (
         <Button type="link" size="small" disabled={record.expired_count === 0} onClick={() => history.push(record.expired_target_path)}>
           {record.expired_count}
-        </Button>
-      ),
-    },
-    {
-      title: '缺失员工数',
-      dataIndex: 'missing_employee_count',
-      valueType: 'digit',
-      width: 120,
-      render: (_, record) => (
-        <Button
-          type="link"
-          size="small"
-          disabled={record.missing_employee_count === 0}
-          onClick={() => history.push(record.missing_employee_target_path)}
-        >
-          {record.missing_employee_count}
         </Button>
       ),
     },

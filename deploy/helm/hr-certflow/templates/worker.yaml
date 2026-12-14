@@ -18,6 +18,8 @@ spec:
       app.kubernetes.io/component: worker
   template:
     metadata:
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
       labels:
         {{- include "hr-certflow.selectorLabels" . | nindent 8 }}
         app.kubernetes.io/component: worker
@@ -46,5 +48,9 @@ spec:
                 name: {{ include "hr-certflow.fullname" . }}-config
             - secretRef:
                 name: {{ .Values.runtimeSecretName }}
+          {{- if .Values.otel.enabled }}
+          env:
+            {{- include "hr-certflow.otel.env" (dict "root" . "serviceName" .Values.otel.workerServiceName) | nindent 12 }}
+          {{- end }}
           resources:
             {{- toYaml .Values.worker.resources | nindent 12 }}

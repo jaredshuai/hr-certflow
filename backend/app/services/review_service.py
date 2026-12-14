@@ -23,8 +23,10 @@ from app.models import CertificateType, EmployeeCertificate, ReviewTask
 from app.schemas.documents import ReviewApproveItem, ReviewTaskRead
 from app.services.audit import record_audit
 from app.services.certificates import (
+    final_certificate_status,
     is_current_certificate_status,
     replace_active_certificates,
+    resolve_certificate_status,
     validate_certificate_business_rules,
     validate_certificate_dates,
 )
@@ -72,6 +74,7 @@ class AuditContext:
     actor_name: str | None = None
     request_id: str | None = None
     ip_address: str | None = None
+    actor_source: str | None = None
 
 
 @dataclass(frozen=True)
@@ -185,7 +188,6 @@ def approve_review_task(
     _assert_document_pending_review(review_task)
 
     now = datetime.now(UTC)
-    target_status = CertificateStatus.ACTIVE
     created_certificates: list[EmployeeCertificate] = []
     all_replaced_certificates: list[EmployeeCertificate] = []
     valid_to_derivations: list[dict[str, str | int]] = []
@@ -197,6 +199,13 @@ def approve_review_task(
             raise CertificateTypeNotFoundError(f"Certificate type {item.certificate_type_id} not found")
         valid_to, valid_to_derivation = resolve_valid_to_for_item(item, certificate_type)
         _validate_item_or_raise(db, item=item, valid_to=valid_to)
+        target_status = resolve_certificate_status(
+            db,
+            CertificateStatus.ACTIVE,
+            certificate_type_id=item.certificate_type_id,
+            valid_to=valid_to,
+            today=now.date(),
+        )
 
         certificate = EmployeeCertificate(
             employee_id=item.employee_id,
@@ -216,8 +225,19 @@ def approve_review_task(
         db.add(certificate)
         db.flush()
 
-        replaced_certificates = replace_active_certificates(db, certificate, now=now, target_status=target_status)
-        certificate.status = target_status
+        replaced_certificates = replace_active_certificates(
+            db,
+            certificate,
+            now=now,
+            target_status=target_status,
+            audit={
+                "actor_name": audit_context.actor_name,
+                "request_id": audit_context.request_id,
+                "ip_address": audit_context.ip_address,
+                "actor_source": audit_context.actor_source,
+            },
+        )
+        certificate.status = final_certificate_status(certificate, target_status)
         db.flush()
 
         created_certificates.append(certificate)
@@ -255,6 +275,7 @@ def approve_review_task(
         actor_name=audit_context.actor_name,
         request_id=audit_context.request_id,
         ip_address=audit_context.ip_address,
+        actor_source=audit_context.actor_source,
     )
     db.commit()
     db.refresh(review_task)
@@ -306,6 +327,7 @@ def reject_review_task(
         actor_name=audit_context.actor_name,
         request_id=audit_context.request_id,
         ip_address=audit_context.ip_address,
+        actor_source=audit_context.actor_source,
     )
     db.commit()
     db.refresh(review_task)

@@ -1,5 +1,6 @@
 config:
   APP_ENV: dev
+  AUTH_REQUIRED: 'false'
   AUTO_CREATE_TABLES: 'false'
   API_CORS_ORIGINS: http://10.34.200.180
   CELERY_NAMESPACE: hr-certflow-dev
@@ -14,15 +15,26 @@ config:
   AWS_REQUEST_CHECKSUM_CALCULATION: when_required
   AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
   UPLOAD_PREFIX: hr-certflow/dev/certificates
+  APP_ID: hr-certflow
+  PUBLIC_BASE_URL: http://10.34.200.180/hr-certflow-dev
+  OIDC_ISSUER_URL: http://10.34.200.180/hydra-dev
+  OIDC_ISSUER_KEY: hydra-jiaxing-company
+  OIDC_CLIENT_ID: hr-certflow-dev
+  AUTHZ_BASE_URL: http://authorization-center-dev.authorization-center-dev.svc.cluster.local:8080
+  SESSION_IDLE_SECONDS: '1800'
+  SESSION_ABSOLUTE_SECONDS: '28800'
+  SESSION_CHECK_INTERVAL_SECONDS: '30'
+  POD_NAMESPACE: hr-certflow-dev
 images:
   api:
     repository: ghcr.io/jaredshuai/hr-certflow-api
-    tag: 361586a5b03b
+    tag: 9ad974de621f
   web:
     repository: ghcr.io/jaredshuai/hr-certflow-web
-    tag: 361586a5b03b
+    tag: 9ad974de621f
 ingress:
   pathPrefix: /hr-certflow-dev
+  authPath: true
 api:
   replicas: 1
 web:

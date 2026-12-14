@@ -1,0 +1,17 @@
+{{- if .Values.feedbackWidget.enabled }}
+# 公共反馈小组件的运行时注入配置。公仓 values 里 url/appId 恒为空；
+# 启用时由部署侧私有 values overlay 注入真实地址与应用标识（绝不进公仓）。
+# 内容以 subPath 覆盖 web 镜像内的 feedback-config.js 占位文件。
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "hr-certflow.fullname" . }}-web-feedback
+  labels:
+    {{- include "hr-certflow.labels" . | nindent 4 }}
+data:
+  feedback-config.js: |
+    window.__FEEDBACK_CONFIG__ = {
+      feedbackWidgetUrl: {{ .Values.feedbackWidget.url | default "" | quote }},
+      feedbackAppId: {{ .Values.feedbackWidget.appId | default "" | quote }},
+    };
+{{- end }}

@@ -30,6 +30,7 @@ import type {
   ReminderTaskStatus,
   ReminderTaskTimeline,
 } from '@/types/domain';
+import { apiErrorMessage, isAuthError } from '@/utils/apiErrors';
 import {
   auditActionLabel,
   auditResourceTypeLabel,
@@ -39,12 +40,12 @@ import {
   reminderEventTypeLabel,
   reminderStatusLabel,
   reminderStatusValueEnum,
+  reminderClosedReasonLabel,
 } from '@/utils/displayLabels';
 import { downloadCsv } from '@/utils/download';
 import { emptyTableText } from '@/utils/emptyStates';
 import { certificateTypeSelectRequest } from '@/utils/formOptions';
 import { message } from '@/utils/messageApi';
-import { actorProvider } from '@/utils/actorProvider';
 import { parseDaysBeforeExpiryText } from '@/utils/reminderPolicyForm';
 
 const feedbackActions: Array<{ label: string; status: FeedbackStatus; content: string; danger?: boolean }> = [
@@ -113,7 +114,10 @@ function reminderFiltersFromSearch(search: string): Record<string, unknown> {
 }
 
 function isDispatchEvent(event: ReminderEvent): event is ReminderEvent & { channel: string } {
-  return dispatchEventTypes.includes(event.event_type) && Boolean(event.channel);
+  // 模拟留痕不算发送，不进入渠道发送汇总。
+  return (
+    dispatchEventTypes.includes(event.event_type) && Boolean(event.channel) && event.payload?.status !== 'simulated'
+  );
 }
 
 function isSuccessfulDispatchEvent(event: ReminderEvent): boolean {
@@ -241,29 +245,25 @@ export default function RemindersPage() {
       policyActionRef.current?.reload();
       return true;
     } catch (error) {
-      message.error(error instanceof Error ? error.message : '提醒策略保存失败');
+      if (isAuthError(error)) return false;
+      message.error(apiErrorMessage(error, '提醒策略保存失败'));
       return false;
     }
   }
 
   async function submitFeedback(record: ReminderTask, status: FeedbackStatus, content: string) {
-    const actor = actorProvider.getCurrent();
-    if (!actor) {
-      message.warning('请先在右上角设置当前操作人');
-      return;
-    }
-
     setSubmittingId(`${record.id}:${status}`);
     try {
       await postResource(`/reminders/tasks/${record.id}/feedback`, {
         status,
         content,
-        created_by: actor.name,
+        expected_updated_at: record.updated_at,
       });
       message.success('人力反馈已记录');
       actionRef.current?.reload();
     } catch (error) {
-      message.error(error instanceof Error ? error.message : '反馈提交失败');
+      if (isAuthError(error)) return;
+      message.error(apiErrorMessage(error, '反馈提交失败'));
     } finally {
       setSubmittingId(undefined);
     }
@@ -276,23 +276,18 @@ export default function RemindersPage() {
       const data = await getResource<ReminderTaskTimeline>(`/reminders/tasks/${reminderTaskId}/timeline`);
       setCurrentTimeline(data);
     } catch (error) {
-      message.error(error instanceof Error ? error.message : '提醒详情加载失败');
+      if (isAuthError(error)) return;
+      message.error(apiErrorMessage(error, '提醒详情加载失败'));
     } finally {
       setTimelineLoading(false);
     }
   }
 
   async function dispatchReminder(record: ReminderTask, simulate: boolean, channels?: string[]) {
-    const operator = actorProvider.getCurrent()?.name;
-    if (!operator) {
-      message.warning('请先在右上角设置当前操作人');
-      return;
-    }
-
     const normalizedChannels = channels?.filter(Boolean);
     setSubmittingId(channelDispatchSubmitId(record.id, simulate, normalizedChannels));
     try {
-      const payload: ReminderDispatchPayload = { operator, simulate };
+      const payload: ReminderDispatchPayload = { simulate };
       if (normalizedChannels && normalizedChannels.length > 0) payload.channels = normalizedChannels;
 
       const result = await postResource<ReminderDispatchResult, ReminderDispatchPayload>(
@@ -300,35 +295,33 @@ export default function RemindersPage() {
         payload,
       );
       message.success(
-        `${simulate ? '模拟提醒' : '提醒发送'}已记录：${result.event_type}，${result.results.length} 个渠道`,
+        simulate
+          ? `模拟提醒已留痕：${result.event_type}，${result.results.length} 个渠道（不推进任务状态，不算已发送）`
+          : `提醒发送已记录：${result.event_type}，${result.results.length} 个渠道`,
       );
       actionRef.current?.reload();
       if (timelineOpen && currentTimeline?.task.id === record.id) {
         await loadTimeline(record.id, false);
       }
     } catch (error) {
-      message.error(error instanceof Error ? error.message : '提醒派发失败');
+      if (isAuthError(error)) return;
+      message.error(apiErrorMessage(error, '提醒派发失败'));
     } finally {
       setSubmittingId(undefined);
     }
   }
 
   async function scanReminderTasks() {
-    const operator = actorProvider.getCurrent()?.name;
-    if (!operator) {
-      message.warning('请先在右上角设置当前操作人');
-      return;
-    }
-
     setScanning(true);
     try {
-      const result = await postResource<ReminderTaskScanResult, ReminderTaskScanPayload>('/reminders/tasks/scan', {
-        operator,
-      });
-      message.success(`已扫描到期证书，新增 ${result.created} 条提醒任务`);
+      const result = await postResource<ReminderTaskScanResult, ReminderTaskScanPayload>('/reminders/tasks/scan', {});
+      message.success(
+        `已扫描到期证书：更新 ${result.status_changed} 条持证状态，新增 ${result.created} 条提醒任务`,
+      );
       actionRef.current?.reload();
     } catch (error) {
-      message.error(error instanceof Error ? error.message : '提醒任务扫描失败');
+      if (isAuthError(error)) return;
+      message.error(apiErrorMessage(error, '提醒任务扫描失败'));
     } finally {
       setScanning(false);
     }
@@ -339,7 +332,8 @@ export default function RemindersPage() {
       await downloadCsv('/reminders/tasks/export.csv', lastSearchParamsRef.current, 'reminder-tasks.csv');
       message.success('提醒任务已开始导出');
     } catch (error) {
-      message.error(error instanceof Error ? error.message : '提醒任务导出失败');
+      if (isAuthError(error)) return;
+      message.error(apiErrorMessage(error, '提醒任务导出失败'));
     }
   }
 
@@ -423,7 +417,12 @@ export default function RemindersPage() {
       valueEnum: reminderStatusValueEnum,
     },
     { title: '提醒策略', dataIndex: 'policy_name', search: false, renderText: (value) => value || '-' },
-    { title: '关闭原因', dataIndex: 'closed_reason', search: false },
+    {
+      title: '闭环原因',
+      dataIndex: 'closed_reason',
+      search: false,
+      renderText: (value) => reminderClosedReasonLabel(value),
+    },
     {
       title: '提醒与反馈',
       valueType: 'option',
@@ -569,7 +568,8 @@ export default function RemindersPage() {
               setPolicyLoadError(undefined);
               return { data, success: true };
             } catch (error) {
-              const description = error instanceof Error ? error.message : '提醒策略加载失败';
+              if (isAuthError(error)) return { data: [], success: false };
+              const description = apiErrorMessage(error, '提醒策略加载失败');
               setPolicyLoadError(description);
               message.error(description);
               return { data: [], success: false };
@@ -608,7 +608,8 @@ export default function RemindersPage() {
             setLoadError(undefined);
             return { data: result.data, total: result.total, success: true };
           } catch (error) {
-            const description = error instanceof Error ? error.message : '提醒任务加载失败';
+            if (isAuthError(error)) return { data: [], success: false };
+            const description = apiErrorMessage(error, '提醒任务加载失败');
             setLoadError(description);
             message.error(description);
             return { data: [], success: false };
@@ -667,7 +668,7 @@ export default function RemindersPage() {
                   {currentTimeline.task.last_event_at || '-'}
                 </Descriptions.Item>
                 <Descriptions.Item label="关闭原因">
-                  {currentTimeline.task.closed_reason || '-'}
+                  {reminderClosedReasonLabel(currentTimeline.task.closed_reason)}
                 </Descriptions.Item>
               </Descriptions>
             </ProCard>

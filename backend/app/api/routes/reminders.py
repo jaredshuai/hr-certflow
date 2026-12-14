@@ -12,12 +12,16 @@ from fastapi.responses import Response
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session, selectinload
 
+from app.api.access import (
+    reminder_collection,
+    reminder_policy_item,
+    reminder_task_item,
+    require_permission,
+)
 from app.api.deps import (
     RequestContext,
-    audit_actor_name,
     audit_context_kwargs,
-    audit_ip_address,
-    audit_request_id,
+    get_current_operator,
     get_request_context,
 )
 from app.core.config import get_settings
@@ -50,9 +54,24 @@ from app.schemas.reminders import (
     ReminderTaskTimelineRead,
 )
 from app.services.audit import record_audit
-from app.services.reminder_service import dispatch_single_reminder_task, scan_and_create_reminder_tasks
+from app.services.certificates import refresh_certificate_expiry_statuses
+from app.services.reminder_service import (
+    dispatch_single_reminder_task,
+    scan_and_create_reminder_tasks,
+    stale_task_close_reason,
+)
 
 router = APIRouter()
+
+# S-01 补齐：策略/任务读与时间线挂 reminder.view；策略写、扫描、派发、反馈与任务
+# 导出（含全量提醒明细）挂 reminder.manage。
+_VIEW_COLLECTION = [Depends(require_permission("reminder.view", reminder_collection))]
+_VIEW_ITEM = [Depends(require_permission("reminder.view", reminder_task_item))]
+_MANAGE_COLLECTION = [Depends(require_permission("reminder.manage", reminder_collection))]
+_MANAGE_POLICY_ITEM = [Depends(require_permission("reminder.manage", reminder_policy_item))]
+_MANAGE_TASK_ITEM = [Depends(require_permission("reminder.manage", reminder_task_item))]
+
+CLOSED_REMINDER_STATUSES = (ReminderTaskStatus.RESOLVED, ReminderTaskStatus.CLOSED)
 
 OPEN_REMINDER_STATUSES = (
     ReminderTaskStatus.PENDING,
@@ -61,6 +80,12 @@ OPEN_REMINDER_STATUSES = (
     ReminderTaskStatus.SECOND_SENT,
     ReminderTaskStatus.ESCALATED,
 )
+
+
+def _normalize_datetime(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        return value.replace(tzinfo=UTC)
+    return value.astimezone(UTC)
 
 
 def _policy_to_read(policy: ReminderPolicy) -> ReminderPolicyRead:
@@ -243,7 +268,7 @@ def build_reminder_tasks_csv(rows: Iterable[ReminderTask]) -> str:
     return "\ufeff" + output.getvalue()
 
 
-@router.get("/policies", response_model=list[ReminderPolicyRead])
+@router.get("/policies", response_model=list[ReminderPolicyRead], dependencies=_VIEW_COLLECTION)
 def list_policies(db: Session = Depends(get_db)) -> list[ReminderPolicyRead]:
     policies = list(
         db.scalars(
@@ -255,7 +280,12 @@ def list_policies(db: Session = Depends(get_db)) -> list[ReminderPolicyRead]:
     return [_policy_to_read(policy) for policy in policies]
 
 
-@router.post("/policies", response_model=ReminderPolicyRead, status_code=status.HTTP_201_CREATED)
+@router.post(
+    "/policies",
+    response_model=ReminderPolicyRead,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=_MANAGE_COLLECTION,
+)
 def create_policy(
     payload: ReminderPolicyCreate,
     db: Session = Depends(get_db),
@@ -282,7 +312,7 @@ def create_policy(
     return _policy_to_read(policy)
 
 
-@router.patch("/policies/{policy_id}", response_model=ReminderPolicyRead)
+@router.patch("/policies/{policy_id}", response_model=ReminderPolicyRead, dependencies=_MANAGE_POLICY_ITEM)
 def update_policy(
     policy_id: UUID,
     payload: ReminderPolicyUpdate,
@@ -324,7 +354,7 @@ def update_policy(
     return _policy_to_read(policy)
 
 
-@router.get("/tasks", response_model=list[ReminderTaskRead])
+@router.get("/tasks", response_model=list[ReminderTaskRead], dependencies=_VIEW_COLLECTION)
 def list_tasks(
     db: Session = Depends(get_db),
     status: Annotated[list[ReminderTaskStatus] | None, Query()] = None,
@@ -336,7 +366,7 @@ def list_tasks(
     return [_task_to_read(row) for row in rows]
 
 
-@router.get("/tasks/page", response_model=ReminderTaskPageRead)
+@router.get("/tasks/page", response_model=ReminderTaskPageRead, dependencies=_VIEW_COLLECTION)
 def page_tasks(
     db: Session = Depends(get_db),
     current: int = 1,
@@ -383,7 +413,7 @@ def page_tasks(
     return ReminderTaskPageRead(data=[_task_to_read(row) for row in rows], total=total)
 
 
-@router.get("/tasks/export.csv")
+@router.get("/tasks/export.csv", dependencies=_MANAGE_COLLECTION)
 def export_tasks_csv(
     db: Session = Depends(get_db),
     keyword: str | None = None,
@@ -416,32 +446,38 @@ def export_tasks_csv(
     )
 
 
-@router.post("/tasks/scan", response_model=ReminderTaskScanRead)
+@router.post("/tasks/scan", response_model=ReminderTaskScanRead, dependencies=_MANAGE_COLLECTION)
 def scan_tasks(
     payload: ReminderTaskScanCreate,
     db: Session = Depends(get_db),
     request_context: RequestContext | None = Depends(get_request_context),
+    operator: str = Depends(get_current_operator),
 ) -> ReminderTaskScanRead:
     scan_date = payload.scan_date or datetime.now(UTC).date()
+    # 持证状态只按真实当天刷新；scan_date 只用于模拟建任务，不能把证书提前推成已过期。
+    status_changed = refresh_certificate_expiry_statuses(db)
     created = scan_and_create_reminder_tasks(db, today=scan_date)
     record_audit(
         db,
         action="reminder_task.scan",
         resource_type="reminder_task",
         after={
+            "status_changed": status_changed,
             "created": created,
             "scan_date": scan_date.isoformat(),
-            "operator": payload.operator,
+            "operator": operator,
         },
-        actor_name=audit_actor_name(request_context, payload.operator),
-        request_id=audit_request_id(request_context),
-        ip_address=audit_ip_address(request_context),
+        **audit_context_kwargs(request_context),
     )
     db.commit()
-    return ReminderTaskScanRead(created=created, scan_date=scan_date)
+    return ReminderTaskScanRead(created=created, scan_date=scan_date, status_changed=status_changed)
 
 
-@router.get("/tasks/{reminder_task_id}/timeline", response_model=ReminderTaskTimelineRead)
+@router.get(
+    "/tasks/{reminder_task_id}/timeline",
+    response_model=ReminderTaskTimelineRead,
+    dependencies=_VIEW_ITEM,
+)
 def get_task_timeline(
     reminder_task_id: UUID,
     db: Session = Depends(get_db),
@@ -487,12 +523,17 @@ def get_task_timeline(
     )
 
 
-@router.post("/tasks/{reminder_task_id}/dispatch", response_model=ReminderDispatchRead)
+@router.post(
+    "/tasks/{reminder_task_id}/dispatch",
+    response_model=ReminderDispatchRead,
+    dependencies=_MANAGE_TASK_ITEM,
+)
 def dispatch_task(
     reminder_task_id: UUID,
     payload: ReminderDispatchCreate,
     db: Session = Depends(get_db),
     request_context: RequestContext | None = Depends(get_request_context),
+    operator: str = Depends(get_current_operator),
 ) -> ReminderDispatchRead:
     reminder_task = db.scalar(
         select(ReminderTask)
@@ -508,20 +549,21 @@ def dispatch_task(
         raise HTTPException(status_code=404, detail="Reminder task not found")
     if reminder_task.status in {ReminderTaskStatus.RESOLVED, ReminderTaskStatus.CLOSED, ReminderTaskStatus.ESCALATED}:
         raise HTTPException(status_code=409, detail="Reminder task is already closed or escalated")
+    if stale_task_close_reason(reminder_task) is not None:
+        raise HTTPException(
+            status_code=409,
+            detail="该持证记录已不需要到期跟进（员工已离职，或记录已归档、已替换），请刷新后查看",
+        )
 
     try:
         event_type, results = dispatch_single_reminder_task(
             db,
             get_settings(),
             reminder_task,
-            operator=payload.operator,
+            operator=operator,
             simulate=payload.simulate,
             channels=payload.channels,
-            request_context={
-                "actor_name": audit_actor_name(request_context),
-                "request_id": audit_request_id(request_context),
-                "ip_address": audit_ip_address(request_context),
-            },
+            request_context=audit_context_kwargs(request_context),
         )
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -540,28 +582,40 @@ def dispatch_task(
     "/tasks/{reminder_task_id}/feedback",
     response_model=FeedbackRead,
     status_code=status.HTTP_201_CREATED,
+    dependencies=_MANAGE_TASK_ITEM,
 )
 def create_feedback(
     reminder_task_id: UUID,
     payload: FeedbackCreate,
     db: Session = Depends(get_db),
     request_context: RequestContext | None = Depends(get_request_context),
+    operator: str = Depends(get_current_operator),
 ) -> Feedback:
-    reminder_task = db.get(ReminderTask, reminder_task_id)
+    reminder_task = db.scalar(select(ReminderTask).where(ReminderTask.id == reminder_task_id).with_for_update())
     if not reminder_task:
         raise HTTPException(status_code=404, detail="Reminder task not found")
+    if payload.expected_updated_at is not None and _normalize_datetime(reminder_task.updated_at) != _normalize_datetime(
+        payload.expected_updated_at
+    ):
+        raise HTTPException(status_code=409, detail="提醒任务已被更新，请刷新后再记录反馈")
+    if reminder_task.status in CLOSED_REMINDER_STATUSES:
+        raise HTTPException(status_code=409, detail="提醒任务已闭环，不能再记录反馈")
 
+    feedback_payload = payload.model_dump(exclude={"expected_updated_at"})
     feedback = Feedback(
         reminder_task_id=reminder_task.id,
         employee_certificate_id=reminder_task.employee_certificate_id,
-        **payload.model_dump(),
+        created_by=operator,
+        **feedback_payload,
     )
     db.add(feedback)
     now = datetime.now(UTC)
     before = ReminderTaskRead.model_validate(reminder_task).model_dump(mode="json")
     reminder_task.last_event_at = now
     if payload.status in {FeedbackStatus.NOTIFIED_EMPLOYEE, FeedbackStatus.PROCESSING}:
-        reminder_task.status = ReminderTaskStatus.WAITING_FEEDBACK
+        # 已升级的案件不因过程反馈回退，否则会重新进入二次提醒。
+        if reminder_task.status != ReminderTaskStatus.ESCALATED:
+            reminder_task.status = ReminderTaskStatus.WAITING_FEEDBACK
     elif payload.status == FeedbackStatus.RENEWED:
         reminder_task.status = ReminderTaskStatus.RESOLVED
         reminder_task.resolved_at = now
@@ -581,8 +635,8 @@ def create_feedback(
             event_type=ReminderEventType.FEEDBACK,
             event_date=now.date(),
             channel="hr_feedback",
-            recipient=payload.created_by,
-            payload=payload.model_dump(mode="json"),
+            recipient=operator,
+            payload=payload.model_dump(mode="json", exclude={"expected_updated_at"}),
             sent_at=now,
         )
     )
@@ -594,13 +648,11 @@ def create_feedback(
         resource_id=str(reminder_task.id),
         before=before,
         after={
-            "feedback": payload.model_dump(mode="json"),
+            "feedback": payload.model_dump(mode="json", exclude={"expected_updated_at"}),
             "task_status": reminder_task.status.value,
             "closed_reason": reminder_task.closed_reason,
         },
-        actor_name=audit_actor_name(request_context, payload.created_by),
-        request_id=audit_request_id(request_context),
-        ip_address=audit_ip_address(request_context),
+        **audit_context_kwargs(request_context),
     )
     db.commit()
     db.refresh(feedback)

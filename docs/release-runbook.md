@@ -51,7 +51,8 @@ The GitHub Actions smoke job verifies:
 - API, web, worker, and beat deployments reach the promoted image tag.
 - Kubernetes rollout status succeeds.
 - `GET http://10.34.200.180/hr-certflow-dev/` returns success.
-- `GET http://10.34.200.180/hr-certflow-dev/api/v1/health` returns success.
+- `python scripts/smoke_api_probe.py --namespace hr-certflow-dev` succeeds
+  against the cluster-internal `/_internal/healthz` path.
 - Celery/Redis smoke succeeds through temporary Kubernetes Jobs.
 - Celery keys stay under the environment prefix and do not use naked `celery` keys.
 
@@ -139,7 +140,7 @@ This is the normal one-command automated release path: the workflow writes the r
 Release smoke expects:
 
 - `GET http://10.34.200.180/hr-certflow/`
-- `GET http://10.34.200.180/hr-certflow/api/v1/health`
+- `python scripts/smoke_api_probe.py --namespace hr-certflow-release`
 - Celery probe `actual_env=release`
 - Worker hostname and routing key containing `hr-certflow-release`
 - Redis keys only under `hr-certflow-release:`
@@ -258,6 +259,65 @@ self-hosted, Linux, X64, shared-k3s-deployer, kb
 
 Do not replace this with an application-owned runner or store deployer kubeconfig material in the repo.
 
+## GlitchTip 前端错误监控注入（可选）
+
+公仓 values 里 `glitchtip.enabled` 恒为 `false`、`dsn` 恒为空：真实 DSN 含内网
+地址，绝不进入公仓（含源码、默认值、注释与 PR 描述）。
+
+注入路径与 GitOps 的衔接（**infra 职责**，与 runtime secrets 同一契约）：
+
+- **正轨**：由 infra 在 Argo CD Application 上配置仓库外的私有 values 源
+  （与 `hr-certflow-runtime-secrets` 一样，值不进仓库、由 infra 持有），覆盖：
+
+  ```yaml
+  # 私有 values 示例（仅存于 infra 侧，不提交公仓；dsn 从内网 GlitchTip 项目的
+  # DSN 页复制）
+  glitchtip:
+    enabled: true
+    dsn: "<内网 GlitchTip DSN>"
+    environment: "dev"      # 可选，缺省时前端按应用前缀自动推断
+    release: ""             # 推荐留空：自动回退为当前 web 镜像 tag，
+                            # 发版即完成版本聚合；仅需要跨版本聚合时才显式填写
+  ```
+
+  chart 据此生成 `<release>-web-glitchtip` ConfigMap，并以 subPath 覆盖 web 镜像内的
+  `glitchtip-config.js` 占位文件；values 变化被 chart 内 checksum annotation 捕获，
+  滚动更新 web Pod 使新配置生效。release 留空时按上文回退为当前 web 镜像 tag；
+  若镜像 tag 仍是 chart 默认占位 `latest` 或空串，release 字段整体省略（避免事件
+  聚到伪版本）。nginx 对该文件返回 `Cache-Control: no-store`，
+  重启后浏览器立即取到新配置。
+
+
+注入唯一路径就是上面的 infra values 覆盖：chart 关闭时 web Deployment 没有该
+ConfigMap 的挂载，手工 kubectl create 无法生效；chart 开启后 ConfigMap 归 Helm
+所有，手工替换又会被 Argo sync 回滚。因此不设 break-glass 捷径，避免配置漂移。
+
+未启用时占位文件为空对象，前端静默跳过初始化，dev/release 镜像内容完全一致，
+不受注入与否影响。
+
+## 公共反馈小组件运行时注入（可选）
+
+与 GlitchTip 同一套契约：公仓 values 里 `feedbackWidget.enabled` 恒为 `false`，
+`url` / `appId` 恒为空；真实脚本地址与应用标识由 infra 在 Argo CD Application 上
+通过仓库外私有 values 源注入。
+
+- **正轨**（仅为字段示例，具体值由 infra 决定）：
+
+  ```yaml
+  feedbackWidget:
+    enabled: true
+    url: "/feedback-dev/widget.js"   # 站内相对路径，或 http/https 绝对地址
+    appId: "hr-certflow-dev"
+  ```
+
+  chart 据此生成 `<release>-web-feedback` ConfigMap，并以 subPath 覆盖 web 镜像内的
+  `feedback-config.js` 占位文件；url/appId 变化被 checksum annotation 捕获，滚动更新
+  web Pod 使新配置生效。nginx 对该文件返回 `Cache-Control: no-store`。
+
+- 未启用时占位文件为空对象，前端不插入任何 `<script>`、不发任何请求，也不暴露
+  `window.__FEEDBACK_CONTEXT__`。地址若未通过安全校验（非单斜杠相对路径、非
+  http/https，或带凭据），同样按关闭处理并在控制台无副作用地跳过。
+
 ## Environment Data Policy
 
 Dev may contain smoke-test uploads, AI extraction samples, and manually created
@@ -288,43 +348,106 @@ Rules:
 
 ## 生产认证配置
 
-HR CertFlow 是 system of record，审计日志中的 actor 必须可信。应用层通过
-trusted proxy 校验实现最小信任链：只采信来自可信网关的 `X-HR-Actor` header。
+HR CertFlow 是 system of record，审计日志中的操作人必须可信。dev 与 release 都由应用
+自己的 `jxccs-access` OIDC 会话认定 Principal：只采信后端 `/auth/*` 建立的业务会话
+（`(issuer, sub)` 与 `issuer_key`），不再从请求体、查询参数或网关身份头接收操作人。
+写接口的 `reviewed_by`、`operator`、`created_by`、`confirmed_by`、`user` 一律忽略，
+落库和审计中的操作人都取自后端当前操作人。
 
 ### 应用层配置
 
-在 Helm values 或 ConfigMap 中设置：
+release 与 dev 的这几项唯一真相源是本仓库 `deploy/gitops/<env>/values.yaml` 的 `config:`
+（Argo CD 经 Helm 渲染为 `hr-certflow-config` ConfigMap），不在 Secret 或 infra 侧配置中。
+`scripts/validate_deploy_artifacts.py` 在 CI 中按与启动校验相同的规则检查。
+
+release：
 
 ```yaml
+APP_ENV: release
 AUTH_REQUIRED: "true"
-TRUSTED_PROXY_CIDRS: "10.34.200.0/24"
+TRUSTED_PROXY_CIDRS: "10.42.0.0/16"   # 集群 Pod 网段；审计 IP 的可信首跳
+APP_ID: hr-certflow
+PUBLIC_BASE_URL: http://<host>/hr-certflow
+OIDC_ISSUER_URL: http://<host>/hydra
+OIDC_ISSUER_KEY: hydra-jiaxing-company
+OIDC_CLIENT_ID: hr-certflow-release
+AUTHZ_BASE_URL: http://authorization-center-release.authorization-center-release.svc.cluster.local:8080
+SESSION_IDLE_SECONDS: "1800"
+SESSION_ABSOLUTE_SECONDS: "28800"
+SESSION_CHECK_INTERVAL_SECONDS: "30"
+POD_NAMESPACE: hr-certflow-release
 ```
 
-- `AUTH_REQUIRED=true`：无 actor 的请求返回 401。
-- `TRUSTED_PROXY_CIDRS`：逗号分隔的 CIDR 列表。非可信来源的 `X-HR-Actor`
-  header 会被剥离（不报错，仅剥离）。
+dev（`deploy/gitops/dev/values.yaml`，同样启用 jxccs-access）：
 
-默认值（`AUTH_REQUIRED=false`、`TRUSTED_PROXY_CIDRS=""`）是过渡态，不破坏
-dev/smoke 流程。真业务上线前必须切换。
+```yaml
+APP_ENV: dev
+AUTH_REQUIRED: "false"
+APP_ID: hr-certflow
+PUBLIC_BASE_URL: http://<host>/hr-certflow-dev
+OIDC_ISSUER_URL: http://<host>/hydra-dev
+OIDC_ISSUER_KEY: hydra-jiaxing-company
+OIDC_CLIENT_ID: hr-certflow-dev
+AUTHZ_BASE_URL: http://authorization-center-dev.authorization-center-dev.svc.cluster.local:8080
+SESSION_IDLE_SECONDS: "1800"
+SESSION_ABSOLUTE_SECONDS: "28800"
+SESSION_CHECK_INTERVAL_SECONDS: "30"
+POD_NAMESPACE: hr-certflow-dev
+```
+
+local（直连本地后端调试）：
+
+```yaml
+APP_ENV: local
+AUTH_REQUIRED: "false"   # 不设 APP_ID：不发 /auth/*，所有请求记在固定开发操作人
+# DEV_OPERATOR_NAME: dev-unauthenticated   # 可选，固定开发操作人名称
+```
+
+- 设置 `APP_ID` 时启用 `jxccs-access` 会话与 `/auth/*` BFF：操作人只来自业务会话，
+  请求里的任何身份头都不采信。会话存储在 Redis（`SESSION_STORE_URL`，来自
+  `hr-certflow-runtime-secrets`）。
+- `TRUSTED_PROXY_CIDRS`：逗号分隔的 CIDR 列表，匹配的是**直连 API 的对端地址**
+  （网关 / ingress Pod 的地址），不是 `X-Forwarded-For` 里的终端用户地址。
+  对端可信时审计 IP 取 `X-Forwarded-For` 第一跳，否则只记录对端地址。
+- `AUTH_REQUIRED=false` 且未接 SDK 时，所有请求都记在固定开发操作人名下
+  （审计 `actor_source=dev-unauthenticated`），请求里的身份头不会被采信。
+- 应用指标默认关闭。只有同时设置 `METRICS_ENABLED=true` 和
+  `METRICS_ALLOWED_CIDRS`（逗号分隔的抓取来源 CIDR，空列表拒绝全部来源）后，
+  API 才对 `GET`/`HEAD /_internal/metrics` 返回 Prometheus 文本。
+  `METRICS_TRUSTED_PROXY_CIDRS` 默认空：不采信 `X-Forwarded-For`，只有直连对端
+  落在该列表里时才取最右侧不受信任的一跳。这三项与 `TRUSTED_PROXY_CIDRS` 无关，
+  由集群侧注入，公开 chart 默认不写具体网段。公开业务 Ingress 不转发该路径；
+  需要单独的 metrics Ingress 时必须同时打开 `metrics.enabled`、
+  `metrics.service.enabled`、`metrics.ingress.enabled`，并提供独立的 class 与 host，
+  路径类型为 Exact。
+
+API 启动时校验，配置不安全时拒绝启动：
+
+- `AUTH_REQUIRED=true` 但 `TRUSTED_PROXY_CIDRS` 为空或含非法 CIDR；
+- `AUTH_REQUIRED=false` 但 `APP_ENV` 不是 `local` / `dev`（`APP_ENV` 缺失按 release 处理）。
+
+### 登录与退出入口
+
+- 登录：`GET <PUBLIC_BASE_URL>/auth/login` → Hydra 授权码 + PKCE → `<前缀>/auth/callback`。
+  前端在 `/api/v1/me` 401 时优先采用响应体 `detail.loginUrl`，缺省回退
+  `<应用前缀>/auth/login`；不再依赖 oauth2-proxy 的 `/oauth2/start`。
+- 退出：`POST <应用前缀>/auth/logout` 只销毁本应用业务会话，不调用上游 end_session。
 
 ### 网关层配置（infra 职责）
 
-1. Ingress（Nginx/Envoy）对接企业 OIDC/SSO。
-2. 认证通过后，网关**覆写**（不是追加）`X-HR-Actor` 为可信身份。
-3. 网关必须 **strip** 客户端自带的 `X-HR-Actor`，防止直连绕过。
-4. Pod 网络 CIDR 配进 `TRUSTED_PROXY_CIDRS`。
-5. 设 `AUTH_REQUIRED=true`。
+1. Traefik 剥离客户端自带的 `X-HR-Actor*` 头（身份头路径已退役，剥离保留为纵深防御）。
+2. 网关不再跑登录代理、不再注入身份头；`<应用前缀>/auth/*` 直接路由到 API。
+3. 直连 API 的 Traefik 所在 Pod 网段（k3s `10.42.0.0/16`）已写入 release values 的
+   `TRUSTED_PROXY_CIDRS`，`AUTH_REQUIRED="true"` 同样写在 release values 中。
 
 ### 验证
 
 ```bash
-curl -H "X-HR-Actor: fake" https://<host>/hr-certflow/api/v1/health
-# 预期：401（非可信来源 + auth_required=true）
+curl -i http://<host>/hr-certflow/api/v1/me
+# 预期：401，body 为 {"detail":{"code":"UNAUTHENTICATED","loginUrl":"/hr-certflow/auth/login"}}
 
-curl -H "X-HR-Actor: real-user" \
-     -H "X-Forwarded-For: <pod-cidr-ip>" \
-     https://<host>/hr-certflow/api/v1/health
-# 预期：200
+curl -i http://<host>/hr-certflow/auth/login
+# 预期：302 到 Hydra 的 /oauth2/auth（带 state / nonce / PKCE）
 ```
 
 ## Dependabot During Release Work

@@ -25,7 +25,6 @@ const certificateStatusLabels: Record<string, string> = {
   ACTIVE: '有效',
   EXPIRING: '即将到期',
   EXPIRED: '已过期',
-  RENEWED: '已续证',
   REPLACED: '已替换',
   ARCHIVED: '已归档',
 };
@@ -69,9 +68,22 @@ const reminderEventTypeLabels: Record<string, string> = {
 const feedbackStatusLabels: Record<string, string> = {
   NOTIFIED_EMPLOYEE: '已通知员工',
   PROCESSING: '办理中',
-  RENEWED: '已换证',
+  RENEWED: '已续证',
   NO_ACTION_REQUIRED: '无需处理',
   EMPLOYEE_LEFT: '员工离职',
+  IGNORED: '已忽略',
+};
+
+const reminderClosedReasonLabels: Record<string, string> = {
+  renewed: '已续证',
+  renewed_by_replacement: '新持证记录已替换（已续证）',
+  certificate_replaced: '持证记录已被替换',
+  certificate_archived: '持证记录已归档',
+  valid_to_changed: '有效期至已变更',
+  employee_left: '员工已离职',
+  duplicate_merged: '重复任务已合并',
+  NO_ACTION_REQUIRED: '无需处理',
+  EMPLOYEE_LEFT: '员工已离职',
   IGNORED: '已忽略',
 };
 
@@ -91,6 +103,7 @@ const auditActionLabels: Record<string, string> = {
   'certificate_document.recognize.failed': '证书智能识别失败',
   'employee_certificate.create': '创建持证记录',
   'employee_certificate.update': '更新持证记录',
+  'employee_certificate.expiry_status.refresh': '按有效期自动更新持证状态',
   'certificate_type.create': '创建证书类型',
   'certificate_type.update': '更新证书类型',
   'certificate_type.import.create': '导入新增证书类型',
@@ -107,6 +120,8 @@ const auditActionLabels: Record<string, string> = {
   'reminder_task.notification.dispatch': '发送提醒通知',
   'reminder_task.notification.manual_dispatch': '手动发送提醒通知',
   'reminder_task.feedback.create': '记录人力反馈',
+  'reminder_task.close': '提醒任务闭环',
+  'employee_certificate.replace': '持证记录被新记录替换',
   'review_task.approve': '复核通过',
   'review_task.reject': '复核驳回',
 };
@@ -142,10 +157,27 @@ export const certificateStatusOptions: Array<{ label: string; value: Certificate
   { label: '有效', value: 'ACTIVE' },
   { label: '即将到期', value: 'EXPIRING' },
   { label: '已过期', value: 'EXPIRED' },
-  { label: '已续证', value: 'RENEWED' },
   { label: '已替换', value: 'REPLACED' },
   { label: '已归档', value: 'ARCHIVED' },
 ];
+
+// 有效 / 即将到期 / 已过期由后端按有效期至推算，表单只让 HR 选“生效”。
+// 手工维护只能登记生效（由有效期推导）或归档；已替换只能由新持证记录产生。
+export const certificateStatusFormOptions: Array<{ label: string; value: CertificateStatus }> = [
+  { label: '生效（按有效期自动判定）', value: 'ACTIVE' },
+  { label: '已归档', value: 'ARCHIVED' },
+];
+
+export const replacedCertificateStatusFormOptions: Array<{ label: string; value: CertificateStatus }> = [
+  { label: '已替换', value: 'REPLACED' },
+];
+
+export const toCertificateFormStatus = (status: CertificateStatus): CertificateStatus | undefined => {
+  if (status === 'EXPIRING' || status === 'EXPIRED') return 'ACTIVE';
+  // 历史遗留的草稿 / 待复核记录需要 HR 重新选择。
+  if (status === 'DRAFT' || status === 'PENDING_REVIEW') return undefined;
+  return status;
+};
 
 export const reviewStatusOptions: Array<{ label: string; value: ReviewStatus }> = [
   { label: '待复核', value: 'PENDING' },
@@ -197,6 +229,10 @@ export function feedbackStatusLabel(value: string | null | undefined): string {
   return labelFromMap(value, feedbackStatusLabels);
 }
 
+export function reminderClosedReasonLabel(value: string | null | undefined): string {
+  return labelFromMap(value, reminderClosedReasonLabels);
+}
+
 export function reminderChannelLabel(value: string | null | undefined): string {
   if (!value) return '-';
   return reminderChannelOptions.find((option) => option.value === value)?.label || value;
@@ -222,7 +258,6 @@ export const certificateStatusValueEnum: StatusValueEnum<CertificateStatus> = {
   ACTIVE: { text: '有效', status: 'Success' },
   EXPIRING: { text: '即将到期', status: 'Warning' },
   EXPIRED: { text: '已过期', status: 'Error' },
-  RENEWED: { text: '已续证', status: 'Success' },
   REPLACED: { text: '已替换', status: 'Default' },
   ARCHIVED: { text: '已归档', status: 'Default' },
 };
@@ -247,11 +282,6 @@ export const reminderStatusValueEnum: StatusValueEnum<ReminderTaskStatus> = {
 export const forceManualReviewValueEnum: StatusValueEnum<'true' | 'false'> = {
   true: { text: '是', status: 'Warning' },
   false: { text: '否', status: 'Success' },
-};
-
-export const certificateTypeRequiredValueEnum: StatusValueEnum<'true' | 'false'> = {
-  true: { text: '必备', status: 'Error' },
-  false: { text: '可选', status: 'Default' },
 };
 
 export const documentStatusValueEnum: StatusValueEnum<DocumentStatus> = {

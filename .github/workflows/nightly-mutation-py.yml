@@ -1,0 +1,149 @@
+# =============================================================================
+# 夜跑变异测试闭环（Python / mutmut 2.x）—— 首轮试点
+# =============================================================================
+# 由 lazypack-discipline `mutation-testing` 配方的
+# skills/lazypack-setup/assets/mutation/workflows/nightly-mutation-py.yml 适配而来。
+# 与配方模板的差异（均为适配本仓基线，见 docs/engineering-baseline.md）：
+#   - 触发面：仅保留 workflow_dispatch 手动触发（定时夜跑已迁出 GitHub Actions
+#     至公司多机弹性常驻池）；
+#   - 补测 issue 默认只做 --dry-run 预览（零 gh 调用，只产出 .mutation-queue/），
+#     手动触发时勾选 create_issues 才真正建 issue；
+#   - 安装走 uv（backend 的 mutation extra + uv.lock），不引入 pip 安装路径；
+#   - 本地和 Actions 共用 scripts/mutmut_nightly.py 校验完成信号、缓存范围与
+#     退出码，与配方 scripts/nightly-mutation-runner.sh 同一口径。
+#
+# 试点范围由仓库根 setup.cfg [mutmut] 与 pytest-mutation.ini 定义（首轮 2 个
+# 核心文件，见文件头注释；实测数据与踩坑见 docs/mutation-testing.md）。
+# 完整的夜跑闭环：
+#   实跑 mutmut -> 导出结果计数 -> 解析存活变异体 -> 基线只涨不跌 -> 补测 issue
+# 工具脚本（scripts/ 下 6 个）由配方逐字分发，版本标记见各文件头 @version 1.2.0。
+# =============================================================================
+
+name: Nightly mutation tests (Python)
+
+on:
+  workflow_dispatch:
+    inputs:
+      create_issues:
+        description: "真实创建补测 issue；不勾选时只做 --dry-run 预览（零 gh 调用）"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+  issues: write
+
+# 同一时刻只跑一轮；上一轮没跑完时，新一轮排队而不是并行改写同一批源文件
+concurrency:
+  group: nightly-mutation-py
+  cancel-in-progress: false
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+
+jobs:
+  mutation-py:
+    name: Mutation tests (pilot scope)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+
+      # 基线工具、issue 创建工具是 Node 程序（.mjs，要求 Node.js 24+）
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+
+      - uses: astral-sh/setup-uv@v8.1.0
+
+      # mutmut<3 装在 backend 的 uv 虚拟环境里（pyproject 的 mutation extra）。
+      # 日常 uv sync --extra dev 不会安装它，也不会影响 CI / 镜像构建。
+      - name: Install backend (dev + mutation extras)
+        run: uv sync --project backend --extra dev --extra mutation --locked --python 3.12
+
+      # mutmut 2.x 的退出码是结果类别的按位或：0 全部杀死；2 有存活；4 有超时；
+      # 8 有可疑；1 致命错误。偶数退出码（存在存活/超时/可疑）是夜跑要处理的
+      # 预期输入。共享辅助器 mutmut_nightly.py 统一裁决：致命错误位、越界码、
+      # 中途 traceback、缺失完成信号、损坏缓存与范围不符都在本步判失败；
+      # 合法全缓存命中重跑（mutmut 不重写 .mutmut-cache）经 SQLite 结构校验
+      # 与 "2. Checking mutants" 完成信号放行，不再误报退出码 2。
+      - name: Run mutation tests (mutmut 2.x)
+        env:
+          MUTMUT_TEST_TIME_MULTIPLIER: ${{ vars.MUTMUT_TEST_TIME_MULTIPLIER }}
+          MUTMUT_TEST_TIME_BASE: ${{ vars.MUTMUT_TEST_TIME_BASE }}
+        run: uv run --no-sync --project backend python scripts/mutmut_nightly.py run
+
+      # 基线工具不读 .mutmut-cache，需要六类状态的 id 清单。
+      # 官方 `mutmut result-ids <status>` 逐类取 id，由共享辅助器组装成基线工具
+      # 认的导出形态（各类别为字符串数组）。该步不做容忍：缓存缺失、result-ids
+      # 失败或完成信号不符时直接失败，不静默跳过基线检查。
+      - name: Export mutmut results JSON (baseline input)
+        run: uv run --no-sync --project backend python scripts/mutmut_nightly.py export
+
+      # 缓存只存状态与坐标，不存替换片段；存活/可疑变异体要配 `mutmut show all`
+      # 的 diff 才能写出 original/mutated，所以先落盘 show 输出再经 --show 传入解析器。
+      # 两份产物都落项目根（解析器 --output 不创建父目录）。
+      - name: Parse surviving mutants into unified report
+        run: |
+          uv run --no-sync --project backend mutmut show all > .mutmut-show-all.txt
+          uv run --no-sync --project backend python scripts/parse_mutmut_report.py --input .mutmut-cache --show .mutmut-show-all.txt --output unified-mutation-report.json
+
+      # 首次运行（仓库里还没有基线文件）：把本轮分数冻结为基线，跑完后提交
+      # .mutation-baseline.json。之后每轮做只涨不跌检查：回归时退出码 2，
+      # 本步失败并中止后面的 issue 创建（回归先由人处理，不自动放行）。
+      - name: Initialize baseline (first run only)
+        if: hashFiles('.mutation-baseline.json') == ''
+        run: node scripts/mutation-baseline.mjs init --input mutmut-results-export.json --lang py
+
+      - name: Check baseline (ratchet; exit 2 on regression)
+        if: hashFiles('.mutation-baseline.json') != ''
+        run: node scripts/mutation-baseline.mjs check --input mutmut-results-export.json --lang py
+
+      # 按文件分组产出补测 issue（人读）+ .mutation-queue/ 队列文件（agent 读）。
+      #   - gh CLI 从 GH_TOKEN 读凭据，用仓库自带的 GITHUB_TOKEN，无需额外 secret；
+      #   - 实建模式与 open 状态的同名 issue 去重，重复夜跑只跳过不重复建；
+      #   - 存在 .equivalent-mutants.json 时自动应用等价变异体豁免；
+      #   - 可通过仓库变量 MUTATION_ISSUE_LABELS（自定义/路由标签）与
+      #     MUTATION_MIN_SURVIVORS（最小可行动存活体阈值，默认 1）控噪；
+      #   - 模式：手动触发默认 --dry-run（不调用 gh，只写队列文件与 body 预览），
+      #     勾选 create_issues 才真正建 issue。
+      - name: Create per-file mutation issues
+        env:
+          CREATE_ISSUES_INPUT: ${{ inputs.create_issues }}
+          MUTATION_ISSUE_LABELS: ${{ vars.MUTATION_ISSUE_LABELS }}
+          MUTATION_MIN_SURVIVORS: ${{ vars.MUTATION_MIN_SURVIVORS }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # 手动触发：默认 --dry-run，勾选 create_issues 才实建（与 open 状态的
+          # 同名 issue 去重，重复运行只跳过不重复建）。
+          mode="dry-run"
+          if [ "$CREATE_ISSUES_INPUT" = "true" ]; then
+            mode="create"
+          fi
+          args=(--input unified-mutation-report.json --output .mutation-queue/manifest.json)
+          if [ -f .equivalent-mutants.json ]; then
+            args+=(--exemptions .equivalent-mutants.json)
+          fi
+          if [ "${mode}" = "create" ]; then
+            node scripts/create-mutation-issues.mjs "${args[@]}"
+          else
+            node scripts/create-mutation-issues.mjs "${args[@]}" --dry-run
+          fi
+
+      # 即便中途失败也上传本轮全部报告，便于排查；路径不存在时只告警不失败
+      - name: Upload mutation reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mutation-reports-py
+          path: |
+            .mutmut-cache
+            .mutmut-run-output.txt
+            .mutmut-show-all.txt
+            mutmut-results-export.json
+            unified-mutation-report.json
+            .mutation-queue/
+          if-no-files-found: warn
+          include-hidden-files: true
+          retention-days: 30

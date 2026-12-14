@@ -7,6 +7,8 @@ from app.api.routes.reports import build_certificate_coverage_report, build_cert
 from app.domain.enums import CertificateStatus, EmploymentStatus
 from app.models import CertificateType, Employee, EmployeeCertificate
 
+ON_ROLL = "/certificates?on_roll=true&"
+
 
 def test_build_certificate_coverage_report_groups_department_type_and_expiry_risk() -> None:
     employee_a = Employee(
@@ -30,9 +32,9 @@ def test_build_certificate_coverage_report_groups_department_type_and_expiry_ris
         department="生产部",
         employment_status=EmploymentStatus.LEFT,
     )
-    safety_type = CertificateType(id=uuid.uuid4(), code="SAFETY", name="安全员证", is_required=True)
-    electric_type = CertificateType(id=uuid.uuid4(), code="ELEC", name="电工证", is_required=False)
-    forklift_type = CertificateType(id=uuid.uuid4(), code="FORK", name="叉车证", is_required=True)
+    safety_type = CertificateType(id=uuid.uuid4(), code="SAFETY", name="安全员证")
+    electric_type = CertificateType(id=uuid.uuid4(), code="ELEC", name="电工证")
+    forklift_type = CertificateType(id=uuid.uuid4(), code="FORK", name="叉车证")
     certificates = [
         EmployeeCertificate(
             employee_id=employee_a.id,
@@ -55,6 +57,14 @@ def test_build_certificate_coverage_report_groups_department_type_and_expiry_ris
             status=CertificateStatus.EXPIRED,
             valid_to=date(2026, 5, 31),
         ),
+        # 离职员工的过期记录不计入风险，也不进入到期月份统计。
+        EmployeeCertificate(
+            employee_id=employee_c.id,
+            certificate_type_id=forklift_type.id,
+            holder_name="王五",
+            status=CertificateStatus.EXPIRED,
+            valid_to=date(2026, 7, 31),
+        ),
     ]
 
     report = build_certificate_coverage_report(
@@ -72,51 +82,34 @@ def test_build_certificate_coverage_report_groups_department_type_and_expiry_ris
             "employee_count": 2,
             "covered_employee_count": 2,
             "coverage": 100,
-            "target_path": "/employees?department=%E5%B7%A5%E7%A8%8B%E9%83%A8&employment_status=ACTIVE",
+            "target_path": "/employees?department=%E5%B7%A5%E7%A8%8B%E9%83%A8&on_roll=true",
         }
     ]
     safety_row = next(row for row in report.certificate_type_risk_rows if row.certificate_type_name == "安全员证")
     electric_row = next(row for row in report.certificate_type_risk_rows if row.certificate_type_name == "电工证")
     forklift_row = next(row for row in report.certificate_type_risk_rows if row.certificate_type_name == "叉车证")
-    assert safety_row.is_required is True
     assert safety_row.active_count == 2
     assert safety_row.expiring_count == 1
-    assert safety_row.missing_employee_count == 0
-    assert safety_row.target_path == f"/certificates?certificate_type_id={safety_type.id}&status_group=risk"
-    assert safety_row.active_target_path == f"/certificates?certificate_type_id={safety_type.id}&status_group=current"
-    assert safety_row.expiring_target_path == f"/certificates?certificate_type_id={safety_type.id}&status=EXPIRING"
-    assert safety_row.expired_target_path == f"/certificates?certificate_type_id={safety_type.id}&status=EXPIRED"
-    assert (
-        safety_row.missing_employee_target_path
-        == f"/employees?employment_status=ACTIVE&missing_certificate_type_id={safety_type.id}"
-    )
-    assert electric_row.is_required is False
+    assert safety_row.target_path == f"{ON_ROLL}certificate_type_id={safety_type.id}&status_group=risk"
+    assert safety_row.active_target_path == f"{ON_ROLL}certificate_type_id={safety_type.id}&status_group=current"
+    assert safety_row.expiring_target_path == f"{ON_ROLL}certificate_type_id={safety_type.id}&status=EXPIRING"
+    assert safety_row.expired_target_path == f"{ON_ROLL}certificate_type_id={safety_type.id}&status=EXPIRED"
     assert electric_row.expired_count == 1
-    assert electric_row.missing_employee_count == 0
     assert electric_row.risk_count == 1
-    assert electric_row.target_path == f"/certificates?certificate_type_id={electric_type.id}&status_group=risk"
-    assert electric_row.expired_target_path == f"/certificates?certificate_type_id={electric_type.id}&status=EXPIRED"
-    assert (
-        electric_row.missing_employee_target_path
-        == f"/employees?employment_status=ACTIVE&missing_certificate_type_id={electric_type.id}"
-    )
-    assert forklift_row.is_required is True
-    assert forklift_row.missing_employee_count == 2
-    assert forklift_row.risk_count == 2
-    assert (
-        forklift_row.missing_employee_target_path
-        == f"/employees?employment_status=ACTIVE&missing_certificate_type_id={forklift_type.id}"
-    )
+    assert electric_row.target_path == f"{ON_ROLL}certificate_type_id={electric_type.id}&status_group=risk"
+    assert electric_row.expired_target_path == f"{ON_ROLL}certificate_type_id={electric_type.id}&status=EXPIRED"
+    assert forklift_row.active_count == 0
+    assert forklift_row.risk_count == 0
     assert [row.model_dump() for row in report.expiry_month_rows] == [
         {
             "category": "2026-05",
             "count": 1,
-            "target_path": "/certificates?status_group=risk&valid_to_from=2026-05-01&valid_to_to=2026-05-31",
+            "target_path": f"{ON_ROLL}status_group=risk&valid_to_from=2026-05-01&valid_to_to=2026-05-31",
         },
         {
             "category": "2026-06",
             "count": 1,
-            "target_path": "/certificates?status_group=risk&valid_to_from=2026-06-01&valid_to_to=2026-06-30",
+            "target_path": f"{ON_ROLL}status_group=risk&valid_to_from=2026-06-01&valid_to_to=2026-06-30",
         },
     ]
 
@@ -129,4 +122,4 @@ def test_build_certificate_coverage_report_csv_is_excel_friendly() -> None:
     assert payload.startswith("\ufeff")
     assert "报表,证书覆盖与风险" in payload
     assert "部门,员工数,已覆盖员工数,覆盖率" in payload
-    assert "证书类型,是否必备,有效数,即将到期,已过期,缺失员工数,风险合计" in payload
+    assert "证书类型,有效数,即将到期,已过期,风险合计" in payload

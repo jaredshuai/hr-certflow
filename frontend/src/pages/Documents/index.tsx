@@ -12,6 +12,7 @@ import type {
   RecognitionDispatch,
   RecognitionStatus,
 } from '@/types/domain';
+import { apiErrorMessage, isAuthError } from '@/utils/apiErrors';
 import {
   auditActionLabel,
   auditResourceTypeLabel,
@@ -23,7 +24,6 @@ import {
 import { downloadCsv } from '@/utils/download';
 import { emptyTableText } from '@/utils/emptyStates';
 import { message } from '@/utils/messageApi';
-import { actorProvider } from '@/utils/actorProvider';
 
 function documentStatusFromSearch(search: string): DocumentStatus | undefined {
   const value = new URLSearchParams(search).get('status');
@@ -60,7 +60,8 @@ export default function DocumentsPage() {
       await downloadCsv('/documents/export.csv', lastSearchParamsRef.current, 'certificate-documents.csv');
       message.success('文件台账已开始导出');
     } catch (error) {
-      message.error(error instanceof Error ? error.message : '文件台账导出失败');
+      if (isAuthError(error)) return;
+      message.error(apiErrorMessage(error, '文件台账导出失败'));
     }
   }
 
@@ -71,23 +72,18 @@ export default function DocumentsPage() {
       message.success('上传完整性已确认');
       actionRef.current?.reload();
     } catch (error) {
-      message.error(error instanceof Error ? error.message : '确认上传失败');
+      if (isAuthError(error)) return;
+      message.error(apiErrorMessage(error, '确认上传失败'));
     } finally {
       setRunningAction(undefined);
     }
   }
 
   async function recognizeDocument(record: CertificateDocument) {
-    const operator = actorProvider.getCurrent()?.name;
-    if (!operator) {
-      message.warning('请先在右上角填写当前操作人');
-      return;
-    }
-
     setRunningAction({ documentId: record.id, action: 'recognize' });
     try {
       await postResource<RecognitionDispatch>(
-        `/documents/${record.id}/recognize-async?user=${encodeURIComponent(operator)}`,
+        `/documents/${record.id}/recognize-async`,
       );
 
       const pollIntervalMs = 2000;
@@ -121,7 +117,8 @@ export default function DocumentsPage() {
         actionRef.current?.reload();
       }
     } catch (error) {
-      message.error(error instanceof Error ? error.message : '重新识别失败');
+      if (isAuthError(error)) return;
+      message.error(apiErrorMessage(error, '重新识别失败'));
     } finally {
       setRunningAction(undefined);
     }
@@ -135,7 +132,8 @@ export default function DocumentsPage() {
       const trace = await getResource<CertificateDocumentTrace>(`/documents/${record.id}/trace`);
       setCurrentTrace(trace);
     } catch (error) {
-      message.error(error instanceof Error ? error.message : '文件追溯链路加载失败');
+      if (isAuthError(error)) return;
+      message.error(apiErrorMessage(error, '文件追溯链路加载失败'));
     } finally {
       setTraceLoading(false);
     }
@@ -245,7 +243,8 @@ export default function DocumentsPage() {
             setLoadError(undefined);
             return { data: result.data, total: result.total, success: true };
           } catch (error) {
-            const description = error instanceof Error ? error.message : '文件台账加载失败';
+            if (isAuthError(error)) return { data: [], success: false };
+            const description = apiErrorMessage(error, '文件台账加载失败');
             setLoadError(description);
             message.error(description);
             return { data: [], success: false };
