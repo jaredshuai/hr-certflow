@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import exists, select, update
+from sqlalchemy import and_, exists, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -176,11 +176,18 @@ class SchedulerJobRunStore:
                 SchedulerJobRun.id != row_id,
             )
         )
+        claimable = or_(
+            SchedulerJobRun.status == "PENDING",
+            and_(
+                SchedulerJobRun.status == "FAILED",
+                SchedulerJobRun.error_code == "LEASE_EXPIRED",
+            ),
+        )
         statement = (
             update(SchedulerJobRun)
             .where(
                 SchedulerJobRun.id == row_id,
-                SchedulerJobRun.status == "PENDING",
+                claimable,
                 ~other_running,
             )
             .values(
@@ -189,6 +196,12 @@ class SchedulerJobRunStore:
                 started_at=now,
                 lease_owner=lease_owner,
                 lease_expires_at=lease_expires_at,
+                finished_at=None,
+                duration_ms=None,
+                http_status=None,
+                error_code=None,
+                error_message=None,
+                summary={},
                 updated_at=now,
             )
         )
@@ -286,7 +299,10 @@ class SchedulerJobRunStore:
             update(SchedulerJobRun)
             .where(
                 SchedulerJobRun.status == "RUNNING",
-                SchedulerJobRun.lease_expires_at < now,
+                or_(
+                    SchedulerJobRun.lease_expires_at.is_(None),
+                    SchedulerJobRun.lease_expires_at < now,
+                ),
             )
             .values(
                 status="FAILED",

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 import json
 import logging
 import re
@@ -9,9 +10,10 @@ import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, cast
 
 from app.core.config import Settings
+from app.db.session import SessionLocal
 from app.services.scheduler_job_runs import (
     RunIdConflictError,
     SchedulerJobRunStore,
@@ -24,6 +26,45 @@ SYSTEM_NAME = "hr-certflow"
 DEFAULT_JOB_NAME = "hr-certflow-certificate-expiry-scan"
 MAX_ERROR_MESSAGE_LENGTH = 2000
 _SAFE_ERROR_CODE = re.compile(r"^[A-Z][A-Z0-9_]{2,63}$")
+
+# Keep the default lease, heartbeat and execution budget inside the CronJob's
+# 60-second activeDeadlineSeconds so a crashed attempt can be reclaimed before
+# the controller gives up and reports the day's trigger as successful.
+DEFAULT_LEASE_SECONDS = 45.0
+DEFAULT_LEASE_RENEW_INTERVAL_SECONDS = 10.0
+DEFAULT_EXECUTION_TIMEOUT_SECONDS = 35.0
+DEFAULT_TIMEOUT_JOIN_SECONDS = 2.0
+_RECONCILE_POLL_ATTEMPTS = 10
+_RECONCILE_POLL_INTERVAL_SECONDS = 0.01
+
+_JOB_EXECUTION_LOCKS: dict[str, threading.Lock] = {}
+_JOB_EXECUTION_LOCKS_GUARD = threading.Lock()
+
+
+def _execution_lock_for(job_name: str) -> threading.Lock:
+    with _JOB_EXECUTION_LOCKS_GUARD:
+        lock = _JOB_EXECUTION_LOCKS.get(job_name)
+        if lock is None:
+            lock = threading.Lock()
+            _JOB_EXECUTION_LOCKS[job_name] = lock
+        return lock
+
+
+def _positional_arity(fn: Callable[..., Any]) -> int:
+    try:
+        signature = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return 0
+    positional = 0
+    for parameter in signature.parameters.values():
+        if parameter.kind in (
+            inspect.Parameter.POSITIONAL_ONLY,
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        ):
+            positional += 1
+        elif parameter.kind is inspect.Parameter.VAR_POSITIONAL:
+            return 2
+    return positional
 
 
 @dataclass(frozen=True)
@@ -59,12 +100,13 @@ class _Outcome:
     summary: dict[str, Any]
     error_code: str | None = None
     error_message: str | None = None
+    settled: bool = True
 
 
-def _default_execute_fn() -> dict[str, int]:
+def _default_execute_fn(cancel_event: threading.Event, db: Any) -> dict[str, int]:
     from app.tasks.reminders import run_certificate_expiry_scan
 
-    return run_certificate_expiry_scan()
+    return run_certificate_expiry_scan(cancel_event=cancel_event, db=db)
 
 
 def _sanitize_error_code(value: str | None) -> str:
@@ -87,10 +129,13 @@ class CertificateExpiryScanTriggerService:
     """Single-flight coordinator and ledger for the daily certificate expiry scan.
 
     Mirrors the managed CronJob contract: same idempotency key terminal replay
-    never re-executes, a leftover PENDING row is claimable by the same key,
-    a concurrent or same-key RUNNING hit returns 202 SKIPPED, and the lease is
-    renewed while the scan runs. finish verifies its UPDATE row count and never
-    reports success when the row was not updated.
+    never re-executes, a leftover PENDING row is claimable by the same key, a
+    live RUNNING lease hit returns 202 SKIPPED, an expired RUNNING lease is
+    recovered as LEASE_EXPIRED and reclaimed with attempt + 1 under the same
+    run_id, and the lease is renewed while the scan runs. A timed-out scan is
+    cancelled, its session is rolled back/closed and the worker is joined;
+    the row is only finished as FAILED once the worker is confirmed stopped,
+    otherwise it stays RUNNING to keep the single-flight index occupied.
     """
 
     def __init__(
@@ -98,24 +143,31 @@ class CertificateExpiryScanTriggerService:
         settings: Settings,
         *,
         store: Any | None = None,
-        execute_fn: Callable[[], dict[str, int]] | None = None,
+        execute_fn: Callable[..., dict[str, int]] | None = None,
         clock: Callable[[], datetime] | None = None,
-        lease_seconds: float = 900.0,
-        lease_renew_interval_seconds: float = 300.0,
-        execution_timeout_seconds: float = 60.0,
+        scan_session_factory: Callable[[], Any] | None = None,
+        lease_seconds: float = DEFAULT_LEASE_SECONDS,
+        lease_renew_interval_seconds: float = DEFAULT_LEASE_RENEW_INTERVAL_SECONDS,
+        execution_timeout_seconds: float = DEFAULT_EXECUTION_TIMEOUT_SECONDS,
+        timeout_join_seconds: float = DEFAULT_TIMEOUT_JOIN_SECONDS,
     ) -> None:
         self.settings = settings
         job_name = (settings.company_scheduler_job_name or "").strip()
         self.job_name = job_name or DEFAULT_JOB_NAME
         self.environment = "release" if settings.app_env == "release" else "dev"
         self.store: SchedulerJobRunStore = store or SchedulerJobRunStore()
-        self.execute_fn = execute_fn or _default_execute_fn
+        self.execute_fn: Callable[..., dict[str, int]] = cast(
+            Callable[..., dict[str, int]], execute_fn or _default_execute_fn
+        )
+        self._execute_arity = _positional_arity(self.execute_fn)
+        self._scan_session_factory = scan_session_factory or SessionLocal
         self._clock = clock or (lambda: datetime.now(UTC))
-        self.lease_seconds = max(1.0, float(lease_seconds))
+        self.lease_seconds = max(0.001, float(lease_seconds))
         self.lease_renew_interval_seconds = max(0.0, float(lease_renew_interval_seconds))
-        self.execution_timeout_seconds = max(1.0, float(execution_timeout_seconds))
+        self.execution_timeout_seconds = max(0.001, float(execution_timeout_seconds))
+        self.timeout_join_seconds = max(0.0, float(timeout_join_seconds))
         self.lease_owner = f"hr-certflow-api-{uuid.uuid4().hex[:8]}"
-        self._execution_lock = threading.Lock()
+        self._execution_lock = _execution_lock_for(self.job_name)
 
     def _now(self) -> datetime:
         now = self._clock()
@@ -123,10 +175,9 @@ class CertificateExpiryScanTriggerService:
 
     def trigger(self, request: TriggerRequest) -> TriggerResult:
         row = self.store.find_by_key(self.job_name, request.idempotency_key)
-        created = False
         if row is None:
             try:
-                row, created = self.store.insert_pending(
+                row, _created = self.store.insert_pending(
                     self.job_name,
                     SYSTEM_NAME,
                     self.environment,
@@ -154,7 +205,6 @@ class CertificateExpiryScanTriggerService:
                         None,
                         False,
                     )
-                created = False
         if (
             request.body_digest is not None
             and row.request_digest is not None
@@ -170,11 +220,43 @@ class CertificateExpiryScanTriggerService:
                 None,
                 False,
             )
-        if not created:
-            if row.status == "PENDING":
-                return self._claim_and_execute(row, request)
-            return self._replay(row)
-        return self._claim_and_execute(row, request)
+        return self._handle_existing(row, request)
+
+    def _handle_existing(self, row: SchedulerRunRow, request: TriggerRequest) -> TriggerResult:
+        if row.status == "PENDING":
+            return self._claim_and_execute(row, request)
+        if row.status == "RUNNING":
+            now = self._now()
+            lease_expires_at = row.lease_expires_at
+            if lease_expires_at is not None and lease_expires_at > now:
+                return self._replay(row)
+            self.store.recover_expired_leases(now)
+            fresh = self.store.find_by_key(self.job_name, request.idempotency_key)
+            if fresh is None:
+                return self._result(
+                    500,
+                    row.run_id,
+                    "FAILED",
+                    row.duration_ms or 0,
+                    row.attempt,
+                    "JOB_STATE_CONFLICT",
+                    None,
+                    False,
+                )
+            if (
+                fresh.status == "RUNNING"
+                and fresh.lease_expires_at is not None
+                and fresh.lease_expires_at > now
+            ):
+                return self._replay(fresh)
+            if fresh.status == "PENDING":
+                return self._claim_and_execute(fresh, request)
+            if fresh.status == "FAILED" and fresh.error_code == "LEASE_EXPIRED":
+                return self._claim_and_execute(fresh, request)
+            return self._replay(fresh)
+        if row.status == "FAILED" and row.error_code == "LEASE_EXPIRED":
+            return self._claim_and_execute(row, request)
+        return self._replay(row)
 
     def _replay(self, row: SchedulerRunRow) -> TriggerResult:
         duration = row.duration_ms or 0
@@ -202,43 +284,55 @@ class CertificateExpiryScanTriggerService:
             200, row.run_id, row.status, duration, row.attempt, row.error_code, summary, False
         )
 
-    def _skip_because_already_running(self, row: SchedulerRunRow) -> TriggerResult:
-        running = self.store.find_running(self.job_name)
-        if running is None:
-            return self._result(
-                500,
-                row.run_id,
-                "FAILED",
-                0,
-                row.attempt,
-                "JOB_STATE_CONFLICT",
-                None,
-                False,
-            )
-        skipped = self.store.mark_skipped(
-            row.id,
-            self._now(),
-            "ALREADY_RUNNING",
-            "another run is RUNNING for this job",
-        )
-        if skipped == 0:
-            return self._result(
-                500,
-                row.run_id,
-                "FAILED",
-                0,
-                row.attempt,
-                "JOB_STATE_CONFLICT",
-                None,
-                False,
-            )
+    def _reconcile_unclaimed(
+        self,
+        row: SchedulerRunRow,
+        request: TriggerRequest,
+        *,
+        poll: bool,
+    ) -> TriggerResult:
+        """Handle a lost claim/lock without mutating a row that is no longer PENDING."""
+        attempts = _RECONCILE_POLL_ATTEMPTS if poll else 1
+        fresh = row
+        for attempt_index in range(attempts):
+            latest = self.store.find_by_key(self.job_name, request.idempotency_key)
+            if latest is not None:
+                fresh = latest
+            if fresh.status != "PENDING":
+                return self._replay(fresh)
+            running = self.store.find_running(self.job_name)
+            if running is not None:
+                if running.id == fresh.id:
+                    return self._replay(running)
+                skipped = self.store.mark_skipped(
+                    fresh.id,
+                    self._now(),
+                    "ALREADY_RUNNING",
+                    "another run is RUNNING for this job",
+                )
+                if skipped:
+                    return self._result(
+                        202, running.run_id, "SKIPPED", 0, 0, "ALREADY_RUNNING", None, False
+                    )
+            if attempt_index < attempts - 1:
+                time.sleep(_RECONCILE_POLL_INTERVAL_SECONDS)
+        latest = self.store.find_by_key(self.job_name, request.idempotency_key)
+        if latest is not None and latest.status != "PENDING":
+            return self._replay(latest)
         return self._result(
-            202, running.run_id, "SKIPPED", 0, 0, "ALREADY_RUNNING", None, False
+            500,
+            fresh.run_id,
+            "FAILED",
+            0,
+            fresh.attempt,
+            "JOB_STATE_CONFLICT",
+            None,
+            False,
         )
 
     def _claim_and_execute(self, row: SchedulerRunRow, request: TriggerRequest) -> TriggerResult:
         if not self._execution_lock.acquire(blocking=False):
-            return self._skip_because_already_running(row)
+            return self._reconcile_unclaimed(row, request, poll=True)
         try:
             now = self._now()
             self.store.recover_expired_leases(now)
@@ -250,12 +344,33 @@ class CertificateExpiryScanTriggerService:
             except Exception:
                 claimed = False
             if not claimed:
-                return self._skip_because_already_running(row)
+                return self._reconcile_unclaimed(row, request, poll=False)
 
             attempt = row.attempt + 1
             started_ns = time.monotonic()
             outcome = self._execute_with_lease(row)
             duration_ms = max(0, int((time.monotonic() - started_ns) * 1000))
+            duration_int = min(duration_ms, 2_147_483_647)
+            if not outcome.settled:
+                self._log_execution_timeout(
+                    request,
+                    row.run_id,
+                    row.idempotency_key,
+                    row.trigger_type,
+                    attempt,
+                    duration_ms,
+                    worker_alive=True,
+                )
+                return self._result(
+                    500,
+                    row.run_id,
+                    "FAILED",
+                    duration_int,
+                    attempt,
+                    "EXECUTION_TIMEOUT",
+                    None,
+                    False,
+                )
             finished_at = self._now()
             status = "SUCCEEDED" if outcome.ok else "FAILED"
             error_code = None if outcome.ok else _sanitize_error_code(outcome.error_code)
@@ -264,7 +379,6 @@ class CertificateExpiryScanTriggerService:
             )
             http_status = 200 if outcome.ok else 500
             summary = outcome.summary if outcome.ok and isinstance(outcome.summary, dict) else {}
-            duration_int = min(duration_ms, 2_147_483_647)
             updated = self.store.finish(
                 row.id,
                 self.lease_owner,
@@ -329,9 +443,21 @@ class CertificateExpiryScanTriggerService:
             self._execution_lock.release()
 
     def _execute_with_lease(self, row: SchedulerRunRow) -> _Outcome:
+        cancel_event = threading.Event()
         lease_lost = threading.Event()
         stop_heartbeat = threading.Event()
         heartbeat: threading.Thread | None = None
+        scan_db: Any | None = None
+        if self._execute_arity >= 2:
+            try:
+                scan_db = self._scan_session_factory()
+            except Exception:
+                return _Outcome(
+                    False,
+                    {},
+                    "SCAN_FAILED",
+                    "failed to open certificate expiry scan session",
+                )
 
         def renew_loop() -> None:
             while not stop_heartbeat.wait(self.lease_renew_interval_seconds):
@@ -376,7 +502,12 @@ class CertificateExpiryScanTriggerService:
 
         def run_scan() -> None:
             try:
-                result_box["value"] = self.execute_fn()
+                if self._execute_arity >= 2:
+                    result_box["value"] = self.execute_fn(cancel_event, scan_db)
+                elif self._execute_arity == 1:
+                    result_box["value"] = self.execute_fn(cancel_event)
+                else:
+                    result_box["value"] = self.execute_fn()
             except BaseException as exc:  # noqa: BLE001 - isolate worker failure from coordinator
                 error_box["error"] = exc
             finally:
@@ -386,13 +517,27 @@ class CertificateExpiryScanTriggerService:
         worker.start()
         finished_in_time = done.wait(self.execution_timeout_seconds)
         if not finished_in_time:
-            outcome = _Outcome(
+            cancel_event.set()
+            stop_heartbeat.set()
+            self._abort_session(scan_db)
+            worker.join(timeout=self.timeout_join_seconds)
+            stopped = not worker.is_alive()
+            if heartbeat is not None:
+                heartbeat.join(timeout=2.0)
+            self._close_session(scan_db)
+            return _Outcome(
                 False,
                 {},
                 "EXECUTION_TIMEOUT",
                 "certificate expiry scan exceeded execution timeout",
+                settled=stopped,
             )
-        elif error_box:
+
+        stop_heartbeat.set()
+        if heartbeat is not None:
+            heartbeat.join(timeout=2.0)
+        self._close_session(scan_db)
+        if error_box:
             outcome = _Outcome(
                 False,
                 {},
@@ -403,18 +548,70 @@ class CertificateExpiryScanTriggerService:
             result = result_box.get("value")
             summary = result if isinstance(result, dict) else {}
             outcome = _Outcome(True, summary)
-
-        stop_heartbeat.set()
-        if heartbeat is not None:
-            heartbeat.join(timeout=2.0)
         if lease_lost.is_set():
             return _Outcome(
                 False,
                 {},
                 "LEASE_LOST",
                 "lease renewal failed while certificate expiry scan was running",
+                settled=True,
             )
         return outcome
+
+    @staticmethod
+    def _abort_session(scan_db: Any | None) -> None:
+        if scan_db is None:
+            return
+        try:
+            scan_db.rollback()
+        except Exception:
+            pass
+        try:
+            scan_db.close()
+        except Exception:
+            pass
+
+    @staticmethod
+    def _close_session(scan_db: Any | None) -> None:
+        if scan_db is None:
+            return
+        try:
+            scan_db.close()
+        except Exception:
+            pass
+
+    def _log_execution_timeout(
+        self,
+        request: TriggerRequest,
+        run_id: str,
+        idempotency_key: str,
+        trigger_type: str,
+        attempt: int,
+        duration_ms: int,
+        *,
+        worker_alive: bool,
+    ) -> None:
+        logger.warning(
+            _json_line(
+                {
+                    "ts": self._now().isoformat().replace("+00:00", "Z"),
+                    "level": "ERROR",
+                    "service": SYSTEM_NAME,
+                    "event": "job.execution_timeout",
+                    "job": self.job_name,
+                    "namespace": request.namespace,
+                    "run_id": run_id,
+                    "idempotency_key": idempotency_key,
+                    "trigger_type": trigger_type,
+                    "attempt": attempt,
+                    "http_status": 500,
+                    "status": "FAILED" if not worker_alive else "RUNNING",
+                    "duration_ms": duration_ms,
+                    "error_code": "EXECUTION_TIMEOUT",
+                    "worker_alive": worker_alive,
+                }
+            )
+        )
 
     def _log_finished(
         self,

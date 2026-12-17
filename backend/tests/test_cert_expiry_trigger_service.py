@@ -102,7 +102,11 @@ class FakeStore:
     ) -> bool:
         with self._lock:
             row = self._get(row_id)
-            if row is None or row.status != "PENDING":
+            eligible = row is not None and (
+                row.status == "PENDING"
+                or (row.status == "FAILED" and row.error_code == "LEASE_EXPIRED")
+            )
+            if not eligible or row is None:
                 return False
             if any(
                 other.id != row_id and other.job_name == job_name and other.status == "RUNNING"
@@ -114,6 +118,12 @@ class FakeStore:
             row.started_at = now
             row.lease_owner = lease_owner
             row.lease_expires_at = lease_expires_at
+            row.finished_at = None
+            row.duration_ms = None
+            row.http_status = None
+            row.error_code = None
+            row.error_message = None
+            row.summary = {}
             return True
 
     def mark_skipped(
@@ -176,10 +186,8 @@ class FakeStore:
         recovered = 0
         with self._lock:
             for row in self._rows.values():
-                if (
-                    row.status == "RUNNING"
-                    and row.lease_expires_at is not None
-                    and row.lease_expires_at < now
+                if row.status == "RUNNING" and (
+                    row.lease_expires_at is None or row.lease_expires_at < now
                 ):
                     row.status = "FAILED"
                     row.error_code = "LEASE_EXPIRED"
@@ -208,7 +216,7 @@ def _settings() -> Settings:
 
 def _service(
     store: FakeStore,
-    execute_fn: Callable[[], dict[str, int]],
+    execute_fn: Callable[..., dict[str, int]],
     **kwargs: Any,
 ) -> CertificateExpiryScanTriggerService:
     return CertificateExpiryScanTriggerService(
@@ -553,3 +561,489 @@ def test_expired_running_lease_is_recovered_before_new_claim() -> None:
     assert rows[f"{JOB}:1735689500"].status == "FAILED"
     assert rows[f"{JOB}:1735689500"].error_code == "LEASE_EXPIRED"
     assert rows[f"{JOB}:1735689600"].status == "SUCCEEDED"
+
+
+def test_default_lease_heartbeat_and_timeout_fit_cronjob_budget() -> None:
+    service = CertificateExpiryScanTriggerService(_settings(), store=FakeStore(), execute_fn=Counter().execute)
+    assert service.lease_seconds == 45.0
+    assert service.lease_renew_interval_seconds == 10.0
+    assert service.execution_timeout_seconds == 35.0
+    assert service.lease_renew_interval_seconds < service.lease_seconds
+    assert service.execution_timeout_seconds < service.lease_seconds < 60.0
+
+
+def test_live_running_lease_same_key_returns_202_skipped() -> None:
+    store = FakeStore()
+    counter = Counter()
+    fixed_now = datetime(2026, 1, 1, 0, 0, 10, tzinfo=UTC)
+    row, created = store.insert_pending(
+        JOB,
+        "hr-certflow",
+        "dev",
+        "scheduled",
+        f"{JOB}:1735689600",
+        "run-live-0001",
+        datetime(2026, 1, 1, tzinfo=UTC),
+        DIGEST,
+        fixed_now,
+    )
+    assert created and row is not None
+    store.claim_running(
+        row.id,
+        JOB,
+        "live-owner",
+        fixed_now,
+        fixed_now + timedelta(seconds=30),
+    )
+    service = _service(
+        store,
+        counter.execute,
+        clock=lambda: fixed_now,
+        lease_renew_interval_seconds=0,
+    )
+    replay = service.trigger(_request(run_id="run-new-0002"))
+    assert replay.http_status == 202
+    assert replay.body["status"] == "SKIPPED"
+    assert replay.body["run_id"] == "run-live-0001"
+    assert replay.error_code == "ALREADY_RUNNING"
+    assert counter.calls == 0
+    assert store.rows()[0].status == "RUNNING"
+
+
+def test_expired_running_lease_same_key_reclaims_attempt_plus_one_same_run_id() -> None:
+    store = FakeStore()
+    counter = Counter()
+    fixed_now = datetime(2026, 1, 1, 0, 1, 0, tzinfo=UTC)
+    old_now = fixed_now - timedelta(minutes=2)
+    row, created = store.insert_pending(
+        JOB,
+        "hr-certflow",
+        "dev",
+        "scheduled",
+        f"{JOB}:1735689600",
+        "run-expired-0001",
+        datetime(2026, 1, 1, tzinfo=UTC),
+        DIGEST,
+        old_now,
+    )
+    assert created and row is not None
+    store.claim_running(
+        row.id,
+        JOB,
+        "crashed-owner",
+        old_now,
+        old_now + timedelta(seconds=45),
+    )
+    service = _service(
+        store,
+        counter.execute,
+        clock=lambda: fixed_now,
+        lease_renew_interval_seconds=0,
+    )
+    result = service.trigger(_request(run_id="run-retry-0002"))
+    assert result.http_status == 200
+    assert result.body["status"] == "SUCCEEDED"
+    assert result.body["run_id"] == "run-expired-0001"
+    assert counter.calls == 1
+    final = store.rows()[0]
+    assert final.status == "SUCCEEDED"
+    assert final.attempt == 2
+    assert final.run_id == "run-expired-0001"
+    assert final.error_code is None
+
+
+def test_expired_running_lease_reclaim_business_failure_stays_terminal() -> None:
+    store = FakeStore()
+    calls = {"count": 0}
+    fixed_now = datetime(2026, 1, 1, 0, 1, 0, tzinfo=UTC)
+    old_now = fixed_now - timedelta(minutes=2)
+    row, created = store.insert_pending(
+        JOB,
+        "hr-certflow",
+        "dev",
+        "scheduled",
+        f"{JOB}:1735689600",
+        "run-expired-0002",
+        datetime(2026, 1, 1, tzinfo=UTC),
+        DIGEST,
+        old_now,
+    )
+    assert created and row is not None
+    store.claim_running(
+        row.id,
+        JOB,
+        "crashed-owner",
+        old_now,
+        old_now + timedelta(seconds=45),
+    )
+
+    def execute() -> dict[str, int]:
+        calls["count"] += 1
+        raise RuntimeError("business failure")
+
+    service = _service(
+        store,
+        execute,
+        clock=lambda: fixed_now,
+        lease_renew_interval_seconds=0,
+    )
+    first = service.trigger(_request(run_id="run-retry-0003"))
+    assert first.http_status == 500
+    assert first.body["status"] == "FAILED"
+    assert first.error_code == "SCAN_FAILED"
+    assert calls["count"] == 1
+    final = store.rows()[0]
+    assert final.status == "FAILED"
+    assert final.error_code == "SCAN_FAILED"
+    assert final.attempt == 2
+    assert final.run_id == "run-expired-0002"
+
+    replay = service.trigger(_request(run_id="run-retry-0004"))
+    assert replay.http_status == 200
+    assert replay.body["status"] == "FAILED"
+    assert replay.error_code == "SCAN_FAILED"
+    assert calls["count"] == 1
+
+
+def test_failed_lease_expired_row_same_key_reclaims() -> None:
+    store = FakeStore()
+    counter = Counter()
+    fixed_now = datetime(2026, 1, 1, 0, 1, 0, tzinfo=UTC)
+    row, created = store.insert_pending(
+        JOB,
+        "hr-certflow",
+        "dev",
+        "scheduled",
+        f"{JOB}:1735689600",
+        "run-lease-failed-1",
+        datetime(2026, 1, 1, tzinfo=UTC),
+        DIGEST,
+        fixed_now,
+    )
+    assert created and row is not None
+    stored = store._get(row.id)
+    assert stored is not None
+    stored.status = "FAILED"
+    stored.attempt = 1
+    stored.error_code = "LEASE_EXPIRED"
+    stored.error_message = "lease expired without heartbeat"
+    stored.finished_at = fixed_now
+    service = _service(
+        store,
+        counter.execute,
+        clock=lambda: fixed_now,
+        lease_renew_interval_seconds=0,
+    )
+    result = service.trigger(_request(run_id="run-lease-failed-2"))
+    assert result.http_status == 200
+    assert result.body["status"] == "SUCCEEDED"
+    assert result.body["run_id"] == "run-lease-failed-1"
+    assert counter.calls == 1
+    final = store.rows()[0]
+    assert final.status == "SUCCEEDED"
+    assert final.attempt == 2
+    assert final.run_id == "run-lease-failed-1"
+
+
+class _BlockingScanSession:
+    def __init__(self) -> None:
+        self.rollback_calls = 0
+        self.close_calls = 0
+        self.closed = threading.Event()
+
+    def rollback(self) -> None:
+        self.rollback_calls += 1
+
+    def close(self) -> None:
+        self.close_calls += 1
+        self.closed.set()
+
+
+def test_timeout_cancels_rolls_back_stops_worker_and_releases_row() -> None:
+    store = FakeStore()
+    session = _BlockingScanSession()
+    entered = threading.Event()
+    calls = {"count": 0}
+
+    def execute(cancel_event: threading.Event, db: _BlockingScanSession) -> dict[str, int]:
+        calls["count"] += 1
+        entered.set()
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            if cancel_event.is_set() or db.closed.is_set():
+                raise RuntimeError("cancelled scan")
+            time.sleep(0.005)
+        return {"status_changed": 0, "created": 0, "dispatched": 0}
+
+    service = _service(
+        store,
+        execute,
+        scan_session_factory=lambda: session,
+        lease_renew_interval_seconds=0,
+        execution_timeout_seconds=0.05,
+        timeout_join_seconds=1.0,
+    )
+    result = service.trigger(_request())
+    assert entered.is_set()
+    assert result.http_status == 500
+    assert result.body["status"] == "FAILED"
+    assert result.error_code == "EXECUTION_TIMEOUT"
+    assert calls["count"] == 1
+    assert session.rollback_calls >= 1
+    assert session.close_calls >= 1
+    row = store.rows()[0]
+    assert row.status == "FAILED"
+    assert row.http_status == 500
+    assert row.error_code == "EXECUTION_TIMEOUT"
+
+    replay = service.trigger(_request())
+    assert replay.http_status == 200
+    assert replay.body["status"] == "FAILED"
+    assert replay.error_code == "EXECUTION_TIMEOUT"
+    assert calls["count"] == 1
+
+
+def test_timeout_unstoppable_worker_keeps_row_running_and_single_flight() -> None:
+    store = FakeStore()
+    release = threading.Event()
+    entered = threading.Event()
+    calls = {"count": 0}
+
+    def execute() -> dict[str, int]:
+        calls["count"] += 1
+        entered.set()
+        assert release.wait(5)
+        return {"status_changed": 0, "created": 0, "dispatched": 0}
+
+    service = _service(
+        store,
+        execute,
+        lease_renew_interval_seconds=0,
+        execution_timeout_seconds=0.05,
+        timeout_join_seconds=0.05,
+    )
+    try:
+        result = service.trigger(_request())
+        assert entered.is_set()
+        assert result.http_status == 500
+        assert result.body["status"] == "FAILED"
+        assert result.error_code == "EXECUTION_TIMEOUT"
+        assert result.executed is False
+        row = store.rows()[0]
+        assert row.status == "RUNNING"
+        assert row.error_code is None
+        assert row.finished_at is None
+        assert row.attempt == 1
+        assert row.lease_expires_at is not None
+        assert calls["count"] == 1
+
+        same_key = service.trigger(_request(run_id="run-second-0002"))
+        assert same_key.http_status == 202
+        assert same_key.body["status"] == "SKIPPED"
+        assert same_key.body["run_id"] == "run-12345678"
+        different_key = service.trigger(_request(bucket="1735689660", run_id="run-other-0003"))
+        assert different_key.http_status == 202
+        assert different_key.body["status"] == "SKIPPED"
+        assert different_key.body["error_code"] == "ALREADY_RUNNING"
+        assert calls["count"] == 1
+    finally:
+        release.set()
+
+
+def test_cancel_aware_production_scan_aborts_before_commit(monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.core.cancellation import OperationCancelledError
+    from app.tasks import reminders
+
+    class FakeDb:
+        def __init__(self) -> None:
+            self.commit_calls = 0
+            self.rollback_calls = 0
+            self.close_calls = 0
+
+        def commit(self) -> None:
+            self.commit_calls += 1
+
+        def rollback(self) -> None:
+            self.rollback_calls += 1
+
+        def close(self) -> None:
+            self.close_calls += 1
+
+    cancel_event = threading.Event()
+    db = FakeDb()
+    called: list[str] = []
+
+    def fake_refresh(_db: object) -> int:
+        called.append("refresh")
+        cancel_event.set()
+        return 1
+
+    def fake_scan(_db: object) -> int:
+        called.append("scan")
+        return 0
+
+    def fake_dispatch(*_args: object, **_kwargs: object) -> int:
+        called.append("dispatch")
+        return 0
+
+    monkeypatch.setattr(reminders, "refresh_certificate_expiry_statuses", fake_refresh)
+    monkeypatch.setattr(reminders, "scan_and_create_reminder_tasks", fake_scan)
+    monkeypatch.setattr(reminders, "dispatch_due_reminder_notifications", fake_dispatch)
+
+    with pytest.raises(OperationCancelledError):
+        reminders.run_certificate_expiry_scan(cancel_event=cancel_event, db=db)
+    assert called == ["refresh"]
+    assert db.commit_calls == 0
+    assert db.rollback_calls == 1
+    assert db.close_calls == 0
+
+
+class _RaceStore(FakeStore):
+    def __init__(self, race_status: str) -> None:
+        super().__init__()
+        self.race_status = race_status
+        self.race_pending = True
+        self.mark_skipped_calls = 0
+
+    def claim_running(
+        self,
+        row_id: int,
+        job_name: str,
+        lease_owner: str,
+        now: datetime,
+        lease_expires_at: datetime,
+    ) -> bool:
+        if self.race_pending:
+            self.race_pending = False
+            with self._lock:
+                row = self._get(row_id)
+                assert row is not None
+                if self.race_status == "RUNNING":
+                    row.status = "RUNNING"
+                    row.attempt += 1
+                    row.started_at = now
+                    row.lease_owner = "other-instance"
+                    row.lease_expires_at = now + timedelta(seconds=45)
+                elif self.race_status == "SUCCEEDED":
+                    row.status = "SUCCEEDED"
+                    row.attempt = 1
+                    row.http_status = 200
+                    row.duration_ms = 3
+                    row.summary = {"status_changed": 1, "created": 0, "dispatched": 0}
+                else:
+                    row.status = self.race_status
+            return False
+        return super().claim_running(row_id, job_name, lease_owner, now, lease_expires_at)
+
+    def mark_skipped(
+        self, row_id: int, now: datetime, error_code: str, error_message: str
+    ) -> int:
+        self.mark_skipped_calls += 1
+        return super().mark_skipped(row_id, now, error_code, error_message)
+
+
+def test_claim_zero_rows_rereads_running_row_and_returns_202_without_mark_skipped() -> None:
+    store = _RaceStore("RUNNING")
+    counter = Counter()
+    service = _service(store, counter.execute, lease_renew_interval_seconds=0)
+    result = service.trigger(_request(run_id="run-race-0001"))
+    assert result.http_status == 202
+    assert result.body["status"] == "SKIPPED"
+    assert result.body["run_id"] == "run-race-0001"
+    assert result.error_code == "ALREADY_RUNNING"
+    assert store.mark_skipped_calls == 0
+    assert counter.calls == 0
+    row = store.rows()[0]
+    assert row.status == "RUNNING"
+
+
+def test_claim_zero_rows_rereads_terminal_row_and_replays_without_mark_skipped() -> None:
+    store = _RaceStore("SUCCEEDED")
+    counter = Counter()
+    service = _service(store, counter.execute, lease_renew_interval_seconds=0)
+    result = service.trigger(_request(run_id="run-race-0002"))
+    assert result.http_status == 200
+    assert result.body["status"] == "SUCCEEDED"
+    assert result.body["summary"] == {"status_changed": 1, "created": 0, "dispatched": 0}
+    assert result.executed is False
+    assert store.mark_skipped_calls == 0
+    assert counter.calls == 0
+
+
+def test_dual_service_instances_share_process_job_lock_and_same_key_gets_202() -> None:
+    store = FakeStore()
+    entered = threading.Event()
+    release = threading.Event()
+    calls = {"count": 0}
+
+    def execute() -> dict[str, int]:
+        calls["count"] += 1
+        entered.set()
+        assert release.wait(5)
+        return {"status_changed": 0, "created": 0, "dispatched": 0}
+
+    first_service = _service(store, execute, lease_renew_interval_seconds=0)
+    second_service = _service(store, execute, lease_renew_interval_seconds=0)
+    assert first_service._execution_lock is second_service._execution_lock
+    pool = ThreadPoolExecutor(max_workers=1)
+    try:
+        first_future = pool.submit(first_service.trigger, _request())
+        assert entered.wait(5)
+        second = second_service.trigger(_request(run_id="run-second-0002"))
+        assert second.http_status == 202
+        assert second.body["status"] == "SKIPPED"
+        assert second.body["run_id"] == "run-12345678"
+        assert second.error_code == "ALREADY_RUNNING"
+        assert calls["count"] == 1
+        release.set()
+        assert first_future.result(timeout=5).http_status == 200
+        assert store.rows()[0].status == "SUCCEEDED"
+        assert store.rows()[0].attempt == 1
+    finally:
+        release.set()
+        pool.shutdown(wait=True)
+
+
+def test_dual_service_different_key_while_running_returns_202_from_lock_path() -> None:
+    store = FakeStore()
+    entered = threading.Event()
+    release = threading.Event()
+    calls = {"count": 0}
+
+    def execute() -> dict[str, int]:
+        calls["count"] += 1
+        entered.set()
+        assert release.wait(5)
+        return {"status_changed": 0, "created": 0, "dispatched": 0}
+
+    first_service = _service(store, execute, lease_renew_interval_seconds=0)
+    second_service = _service(store, execute, lease_renew_interval_seconds=0)
+    pool = ThreadPoolExecutor(max_workers=1)
+    try:
+        first_future = pool.submit(first_service.trigger, _request())
+        assert entered.wait(5)
+        second = second_service.trigger(_request(bucket="1735689660", run_id="run-second-0003"))
+        assert second.http_status == 202
+        assert second.body["status"] == "SKIPPED"
+        assert second.body["error_code"] == "ALREADY_RUNNING"
+        assert second.body["run_id"] == "run-12345678"
+        assert calls["count"] == 1
+        release.set()
+        assert first_future.result(timeout=5).http_status == 200
+        rows = {row.idempotency_key: row for row in store.rows()}
+        assert rows[f"{JOB}:1735689660"].status == "SKIPPED"
+        assert rows[f"{JOB}:1735689600"].status == "SUCCEEDED"
+    finally:
+        release.set()
+        pool.shutdown(wait=True)
+
+
+def test_process_lock_is_scoped_per_job_name() -> None:
+    other_settings = Settings(app_env="dev", company_scheduler_job_name="another-job")
+    first = _service(FakeStore(), Counter().execute)
+    second = _service(FakeStore(), Counter().execute)
+    other = CertificateExpiryScanTriggerService(
+        other_settings, store=FakeStore(), execute_fn=Counter().execute
+    )
+    assert first._execution_lock is second._execution_lock
+    assert first._execution_lock is not other._execution_lock
