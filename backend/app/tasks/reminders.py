@@ -8,8 +8,12 @@ from app.services.certificates import refresh_certificate_expiry_statuses
 from app.services.reminder_service import dispatch_due_reminder_notifications, scan_and_create_reminder_tasks
 
 
-@celery_app.task(name="app.tasks.reminders.scan_certificate_expiry")
-def scan_certificate_expiry() -> dict[str, int]:
+def run_certificate_expiry_scan() -> dict[str, int]:
+    """Refresh expiry statuses, create due reminder tasks and dispatch notifications.
+
+    Shared by the legacy Celery Beat task and the managed k3s CronJob internal
+    trigger so both entry points execute exactly the same business logic.
+    """
     with business_span("task.reminder_scan", {"task.name": "reminder_scan"}):
         db = SessionLocal()
         try:
@@ -23,3 +27,8 @@ def scan_certificate_expiry() -> dict[str, int]:
             raise
         finally:
             db.close()
+
+
+@celery_app.task(name="app.tasks.reminders.scan_certificate_expiry")
+def scan_certificate_expiry() -> dict[str, int]:
+    return run_certificate_expiry_scan()

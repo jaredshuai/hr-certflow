@@ -10,6 +10,7 @@ from app.models.hr import (
     ReminderPolicy,
     ReminderTask,
     ReviewTask,
+    SchedulerJobRun,
 )
 
 __all__ = [
@@ -24,4 +25,5 @@ __all__ = [
     "ReminderPolicy",
     "ReminderTask",
     "ReviewTask",
+    "SchedulerJobRun",
 ]

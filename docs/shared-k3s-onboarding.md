@@ -48,6 +48,27 @@ is the only login entry, and the transitional `oauth2-proxy` + actor-header
 adapter chain must not be reintroduced (stripping client-supplied
 `X-HR-Actor*` headers stays as defence in depth).
 
+## Optional Managed Certificate Expiry CronJob
+
+The daily 08:00 certificate expiry scan can be moved from Celery Beat to a
+managed k3s CronJob. Both switches default off so existing deployments are
+unchanged:
+
+- `CERT_EXPIRY_CRONJOB_EXTERNAL_ENABLED=true` makes Celery Beat skip only the
+  daily certificate expiry scan; `fail-stale-parsing-documents` stays scheduled.
+- The internal trigger listens at `POST /_internal/scheduler/certificate-expiry-scan/trigger`
+  on the cluster-internal API Service. The public Ingress never routes
+  `/_internal` paths. It fails closed unless the runtime secret carries
+  `COMPANY_SCHEDULER_TRIGGER_TOKEN`, and validates the standard scheduler
+  headers before writing to the business-PG `scheduler_job_run` ledger
+  (Alembic `0010`).
+- Helm enables it with `certificateExpiryCronJob.enabled=true` plus
+  `certExpiryCronJobExternalEnabled=true` (or
+  `config.CERT_EXPIRY_CRONJOB_EXTERNAL_ENABLED=true`). The trigger image defaults
+  to `python:3.12-slim`; deployment-side values should pin the internal mirror
+  by digest. The chart renders no NetworkPolicy; infra pre-provisions the
+  minimal unidirectional trigger-to-API policy and the runtime secret key.
+
 ## Smoke
 
 - Backend probe: `GET /_internal/healthz`, cluster-internal and the exact path

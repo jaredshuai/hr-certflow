@@ -71,7 +71,11 @@ class RequestContextMiddleware:
             # 无会话 401（带 loginUrl）、身份不合格 403、授权中心不可用 503；
             # 仅探针与 SDK 自己的 /auth/* 不要求会话。
             path = request.url.path
-            if path not in AUTH_BYPASS_PATHS and not is_access_route(path):
+            if (
+                path not in AUTH_BYPASS_PATHS
+                and path not in internal.INTERNAL_TOKEN_AUTH_PATHS
+                and not is_access_route(path)
+            ):
                 try:
                     # Copy the active span context into the worker thread so a
                     # principal lookup keeps its trace even on thread pools
@@ -95,7 +99,10 @@ class RequestContextMiddleware:
 
         # 没有操作人的请求一律 401(dev 固定开发操作人总是存在)。
         # 探针端点精确绕过:仅 /_internal/healthz 豁免,/api/v1/* 不豁免。
-        auth_bypassed = request.url.path in AUTH_BYPASS_PATHS
+        auth_bypassed = (
+            request.url.path in AUTH_BYPASS_PATHS
+            or request.url.path in internal.INTERNAL_TOKEN_AUTH_PATHS
+        )
         if not context.actor_name and not auth_bypassed:
             response = {
                 "type": "http.response.start",

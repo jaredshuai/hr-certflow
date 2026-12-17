@@ -81,6 +81,8 @@ runtimeSecretKeys:
   - OIDC_CLIENT_SECRET
   # Credential-bearing session-store URL; declare it here, never in configMapKeys.
   - SESSION_STORE_URL
+  # Managed k3s CronJob internal trigger token (Item #318); infra generates it.
+  - COMPANY_SCHEDULER_TRIGGER_TOKEN
 
 configMapKeys:
   - APP_NAME
@@ -118,6 +120,9 @@ configMapKeys:
   - SESSION_CHECK_INTERVAL_SECONDS
   - POD_NAMESPACE
   - MAIL_FROM
+  # Item #318: optional managed CronJob external trigger switch and job name.
+  - CERT_EXPIRY_CRONJOB_EXTERNAL_ENABLED
+  - COMPANY_SCHEDULER_JOB_NAME
 
 smoke:
   dev:

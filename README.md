@@ -100,6 +100,39 @@ Smoke targets:
   switches under `otel.enabled` / `otel.otlpEndpoint` and emits no `OTEL_*`
   variables from public defaults.
 
+### Managed Certificate Expiry CronJob (optional, off by default)
+
+The daily 08:00 certificate expiry scan can run through a managed k3s CronJob
+instead of Celery Beat. Defaults preserve the existing deployment:
+
+- `CERT_EXPIRY_CRONJOB_EXTERNAL_ENABLED=false` keeps the Celery Beat
+  `daily-certificate-expiry-scan` schedule. Setting it to `true` removes that
+  Beat entry (keeping `fail-stale-parsing-documents`) so the external CronJob
+  cannot double-run the scan.
+- `COMPANY_SCHEDULER_TRIGGER_TOKEN` is a runtime secret key; the internal
+  trigger endpoint fails closed while it is unset and compares the Bearer token
+  in constant time.
+- `POST /_internal/scheduler/certificate-expiry-scan/trigger` is reachable only
+  through the cluster-internal API Service. The public Ingress never routes
+  `/_internal` paths. Requests validate the standard `X-Job-Run-Id`,
+  `X-Idempotency-Key` (or `X-Job-Idempotency-Key`), `X-CronJob-Name` (or
+  `X-Job-Name`), `X-Trigger-Type` (or `X-Job-Trigger-Type`) and
+  `X-Scheduled-At` (or `X-Job-Scheduled-At`) headers, and record every run in
+  the business-PG `scheduler_job_run` ledger (Alembic `0010`).
+- Terminal idempotency-key replay returns the persisted result without
+  re-running; a leftover `PENDING` row can be reclaimed by the same key;
+  concurrent or same-key `RUNNING` requests return `202 SKIPPED`; the scan
+  renews its lease while running and a zero-row `finish` update returns `500`.
+- Helm `certificateExpiryCronJob.enabled=false` by default. Enabling it
+  requires `certExpiryCronJobExternalEnabled=true` (or
+  `config.CERT_EXPIRY_CRONJOB_EXTERNAL_ENABLED=true`), renders the three-layer
+  `company-scheduler` labels and standard annotations, and uses the
+  `0 8 * * *` `Asia/Shanghai` schedule with `concurrencyPolicy: Forbid`.
+  The trigger image defaults to the public `python:3.12-slim` placeholder; a
+  deployment-side values overlay should pin the internal mirror by digest.
+  This chart renders zero NetworkPolicy objects; infra pre-provisions the
+  minimal unidirectional trigger-to-API policy.
+
 The chart assumes infra has already provisioned:
 
 - `hr-certflow-dev` and `hr-certflow-release`

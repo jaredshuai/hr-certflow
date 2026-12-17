@@ -188,3 +188,51 @@ ingress:
   # 为 true 时追加 <pathPrefix>/auth → api（jxccs-access 的 /auth/* 路由）。dev 与 release 均开启。
   authPath: false
   annotations: {}
+# When true, the app ConfigMap sets CERT_EXPIRY_CRONJOB_EXTERNAL_ENABLED=true
+# so Celery Beat stops registering the daily certificate expiry scan. Requires
+# certificateExpiryCronJob.enabled=true; the CronJob template fails closed if
+# the two switches disagree.
+certExpiryCronJobExternalEnabled: false
+
+# Optional managed k3s CronJob for the daily 08:00 certificate expiry scan
+# (Item #318). Default OFF so existing dev/release renders are unchanged.
+# Contract: shared-k3s-v1/company-cronjob-scheduler-standard.md.
+# This business chart never renders a NetworkPolicy; infra pre-provisions the
+# minimal unidirectional trigger -> API policy.
+certificateExpiryCronJob:
+  enabled: false
+  # Empty = <fullname>-certificate-expiry-scan.
+  name: ""
+  system: hr-certflow
+  job: certificate-expiry-scan
+  # Empty = derived from namespace suffix (-dev / -release); a conflicting
+  # explicit value fails the render.
+  env: ""
+  schedule: "0 8 * * *"
+  timeZone: "Asia/Shanghai"
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 300
+  suspend: false
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 5
+  backoffLimit: 1
+  activeDeadlineSeconds: 60
+  httpTimeoutSeconds: 30
+  ttlSecondsAfterFinished: 86400
+  timeoutSecondsAnnotation: "60"
+  maxAgeSeconds: 93600
+  displayName: "HR 证书到期扫描"
+  description: "每日 08:00 刷新证书到期状态、生成提醒任务并派发通知"
+  owner: "hr-certflow"
+  rerunPolicy: "失败可由 cronjob-console 人工重跑；同计划时刻幂等去重，并发期返回 SKIPPED"
+  runbook: "docs/release-runbook.md"
+  schedulePeriodSeconds: 86400
+  trigger:
+    # Public placeholder. Deployment-side values overlays pin repository,
+    # tag and an immutable digest for the internal mirror; never commit the
+    # internal registry address or its IP to this public repository.
+    image:
+      repository: python
+      tag: "3.12-slim"
+      digest: ""
+      pullPolicy: IfNotPresent

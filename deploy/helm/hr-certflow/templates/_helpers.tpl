@@ -28,6 +28,31 @@ app.kubernetes.io/name: {{ include "hr-certflow.name" . }}
 app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end -}}
 
+
+{{- define "hr-certflow.certExpiryCronJobName" -}}
+{{- if .Values.certificateExpiryCronJob.name -}}
+{{- .Values.certificateExpiryCronJob.name -}}
+{{- else -}}
+{{- include "hr-certflow.fullname" . -}}-certificate-expiry-scan
+{{- end -}}
+{{- end -}}
+
+{{- define "hr-certflow.certExpiryEnv" -}}
+{{- if hasSuffix "-release" .Release.Namespace -}}
+release
+{{- else if hasSuffix "-dev" .Release.Namespace -}}
+dev
+{{- else -}}
+{{- fail (printf "certificateExpiryCronJob requires a namespace ending in -dev or -release, got: %s" .Release.Namespace) -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "hr-certflow.certExpiryExternalEnabled" -}}
+{{- $values := .Values | deepCopy | mustToJson | mustFromJson -}}
+{{- $cfg := toString (dig "config" "CERT_EXPIRY_CRONJOB_EXTERNAL_ENABLED" "" $values) -}}
+{{- if or (eq (lower (trim $cfg)) "true") .Values.certExpiryCronJobExternalEnabled -}}true{{- else -}}false{{- end -}}
+{{- end -}}
+
 {{- define "hr-certflow.intOrPercent" -}}
 {{- $value := toString . -}}
 {{- if regexMatch "^[0-9]+$" $value -}}

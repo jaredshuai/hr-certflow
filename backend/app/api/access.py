@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
+from dataclasses import replace
 from typing import Any
 from uuid import UUID
 
@@ -83,6 +84,15 @@ def install_access(app: FastAPI, settings: Settings) -> AccessRuntime:
     """按环境变量构造 SDK 配置并挂载 /auth/* 路由与会话/CSRF 中间件；配置非法直接抛错拒绝启动。"""
     # 环境门禁由 SDK 的 AccessConfig.validate 承担（release 拒绝一切 mock 配置并强制真实 OIDC）。
     config = AccessConfig.from_env()
+    # Item #318: the managed CronJob trigger authenticates with its own Bearer
+    # token and never carries a browser Origin/session, so exempt only that
+    # exact internal path from the session CSRF middleware.
+    from app.api.routes import internal as internal_routes
+
+    config = replace(
+        config,
+        csrf_exempt_paths=(*config.csrf_exempt_paths, internal_routes.TRIGGER_PATH),
+    )
     # BaseSettings also reads .env; a dotenv-only APP_ID would enable this branch while the SDK
     # (os.environ only) sees none. Refuse to start with a clear error instead of failing obscurely.
     if config.app_id != settings.app_id:

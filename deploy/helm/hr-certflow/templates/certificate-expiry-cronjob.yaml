@@ -1,0 +1,220 @@
+{{- if .Values.certificateExpiryCronJob.enabled }}
+{{- $cron := .Values.certificateExpiryCronJob -}}
+{{- $externalEnabled := include "hr-certflow.certExpiryExternalEnabled" . | trim -}}
+{{- if ne $externalEnabled "true" -}}
+{{- fail "certificateExpiryCronJob.enabled=true requires certExpiryCronJobExternalEnabled=true (or config.CERT_EXPIRY_CRONJOB_EXTERNAL_ENABLED=true) to disable the Celery Beat daily scan and prevent double-run" -}}
+{{- end -}}
+{{- $derivedEnv := include "hr-certflow.certExpiryEnv" . | trim -}}
+{{- if and $cron.env (ne $cron.env $derivedEnv) -}}
+{{- fail (printf "certificateExpiryCronJob.env=%s must match namespace suffix env=%s" $cron.env $derivedEnv) -}}
+{{- end -}}
+{{- if ne $cron.concurrencyPolicy "Forbid" -}}
+{{- fail "certificateExpiryCronJob.concurrencyPolicy must be Forbid" -}}
+{{- end -}}
+{{- if not $cron.schedule -}}
+{{- fail "certificateExpiryCronJob.schedule is required" -}}
+{{- end -}}
+{{- if not $cron.timeZone -}}
+{{- fail "certificateExpiryCronJob.timeZone is required" -}}
+{{- end -}}
+{{- if not $cron.trigger.image.repository -}}
+{{- fail "certificateExpiryCronJob.trigger.image.repository is required" -}}
+{{- end -}}
+{{- if not $cron.trigger.image.tag -}}
+{{- fail "certificateExpiryCronJob.trigger.image.tag is required" -}}
+{{- end -}}
+{{- if $cron.trigger.image.digest -}}
+{{- if not (regexMatch "^sha256:[0-9a-f]{64}$" $cron.trigger.image.digest) -}}
+{{- fail "certificateExpiryCronJob.trigger.image.digest must be sha256:<64 lowercase hex>" -}}
+{{- end -}}
+{{- end -}}
+{{- $jobName := include "hr-certflow.certExpiryCronJobName" . | trim -}}
+{{- $triggerURL := printf "http://%s-api.%s.svc.cluster.local:%v/_internal/scheduler/certificate-expiry-scan/trigger" (include "hr-certflow.fullname" .) .Release.Namespace .Values.api.port -}}
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ $jobName }}
+  labels:
+    app.kubernetes.io/managed-by: company-scheduler
+    company.jxccs/system: {{ $cron.system }}
+    company.jxccs/env: {{ $derivedEnv }}
+    company.jxccs/job: {{ $cron.job }}
+    app.kubernetes.io/name: {{ $cron.job }}
+    app.kubernetes.io/part-of: {{ $cron.system }}
+  annotations:
+    company.jxccs/display-name: {{ $cron.displayName | quote }}
+    company.jxccs/description: {{ $cron.description | quote }}
+    company.jxccs/owner: {{ $cron.owner | quote }}
+    company.jxccs/timeout-seconds: {{ $cron.timeoutSecondsAnnotation | quote }}
+    company.jxccs/rerun-policy: {{ $cron.rerunPolicy | quote }}
+    company.jxccs/max-age-seconds: {{ $cron.maxAgeSeconds | quote }}
+    company.jxccs/runbook: {{ $cron.runbook | quote }}
+spec:
+  schedule: {{ $cron.schedule | quote }}
+  timeZone: {{ $cron.timeZone | quote }}
+  concurrencyPolicy: {{ $cron.concurrencyPolicy }}
+  startingDeadlineSeconds: {{ $cron.startingDeadlineSeconds }}
+  suspend: {{ $cron.suspend }}
+  successfulJobsHistoryLimit: {{ $cron.successfulJobsHistoryLimit }}
+  failedJobsHistoryLimit: {{ $cron.failedJobsHistoryLimit }}
+  jobTemplate:
+    metadata:
+      labels:
+        app.kubernetes.io/managed-by: company-scheduler
+        company.jxccs/system: {{ $cron.system }}
+        company.jxccs/env: {{ $derivedEnv }}
+        company.jxccs/job: {{ $cron.job }}
+        app.kubernetes.io/name: {{ $cron.job }}
+        app.kubernetes.io/part-of: {{ $cron.system }}
+    spec:
+      backoffLimit: {{ $cron.backoffLimit }}
+      activeDeadlineSeconds: {{ $cron.activeDeadlineSeconds }}
+      ttlSecondsAfterFinished: {{ $cron.ttlSecondsAfterFinished }}
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/managed-by: company-scheduler
+            company.jxccs/system: {{ $cron.system }}
+            company.jxccs/env: {{ $derivedEnv }}
+            company.jxccs/job: {{ $cron.job }}
+            app.kubernetes.io/name: {{ $cron.job }}
+            app.kubernetes.io/part-of: {{ $cron.system }}
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          imagePullSecrets:
+            {{- toYaml .Values.imagePullSecrets | nindent 12 }}
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            seccompProfile: { type: RuntimeDefault }
+          containers:
+            - name: trigger
+              image: "{{ $cron.trigger.image.repository }}:{{ $cron.trigger.image.tag }}{{ if $cron.trigger.image.digest }}@{{ $cron.trigger.image.digest }}{{ end }}"
+              imagePullPolicy: {{ $cron.trigger.image.pullPolicy | default "IfNotPresent" }}
+              command: ["python", "-u", "-c"]
+              args:
+                - |
+                  import datetime, json, os, re, sys, time, urllib.error, urllib.request
+
+                  cronjob_name = os.environ["CRONJOB_NAME"]
+                  namespace = os.environ.get("POD_NAMESPACE", "")
+                  pod_name = os.environ.get("POD_NAME", "")
+                  job_name = os.environ.get("JOB_NAME", "").strip() or pod_name
+                  token = os.environ["COMPANY_SCHEDULER_TRIGGER_TOKEN"]
+                  trigger_url = os.environ["TRIGGER_URL"]
+                  period = int(os.environ.get("JOB_SCHEDULE_PERIOD_SECONDS", "86400"))
+                  http_timeout = float(os.environ.get("HTTP_TIMEOUT_SECONDS", "30"))
+
+                  now = int(time.time())
+                  run_id = f"{cronjob_name}-{now}-{os.urandom(4).hex()}"
+                  # F1: only CronJob-controller Jobs (<cronjob>-<digits>) are
+                  # scheduled; kubectl create job --from and console manual names
+                  # fall through to manual with a non-bucket idempotency key.
+                  scheduled = bool(re.fullmatch(re.escape(cronjob_name) + r"-[0-9]+", job_name))
+                  if scheduled:
+                      trigger_type = "scheduled"
+                      scheduled_epoch = now - (now % period)
+                      scheduled_at = datetime.datetime.fromtimestamp(
+                          scheduled_epoch, datetime.timezone.utc
+                      ).strftime("%Y-%m-%dT%H:%M:%SZ")
+                      idempotency_key = f"{cronjob_name}:{scheduled_epoch}"
+                  else:
+                      trigger_type = "manual"
+                      scheduled_at = datetime.datetime.now(
+                          datetime.timezone.utc
+                      ).strftime("%Y-%m-%dT%H:%M:%SZ")
+                      idempotency_key = f"{cronjob_name}:manual:{job_name}"
+
+                  headers = {
+                      "Authorization": f"Bearer {token}",
+                      "Content-Type": "application/json",
+                      "User-Agent": "company-cronjob-trigger/1.0",
+                      "X-Job-Run-Id": run_id,
+                      "X-Idempotency-Key": idempotency_key,
+                      "X-CronJob-Name": f"{namespace}/{cronjob_name}",
+                      "X-Trigger-Type": trigger_type,
+                      "X-Scheduled-At": scheduled_at,
+                      "X-Request-Id": run_id,
+                  }
+                  request = urllib.request.Request(trigger_url, data=b"{}", headers=headers, method="POST")
+                  started = time.monotonic()
+                  http_status = 0
+                  body = b""
+                  try:
+                      with urllib.request.urlopen(request, timeout=http_timeout) as response:
+                          http_status = response.status
+                          body = response.read(65536)
+                  except urllib.error.HTTPError as error:
+                      http_status = error.code
+                      try:
+                          body = error.read(65536)
+                      except Exception:
+                          body = b""
+                  except Exception:
+                      http_status = 0
+                  duration_ms = int((time.monotonic() - started) * 1000)
+                  status = "FAILED"
+                  error_code = None
+                  try:
+                      payload = json.loads(body.decode("utf-8", "replace")) if body else {}
+                      if isinstance(payload, dict):
+                          if isinstance(payload.get("status"), str):
+                              status = payload["status"]
+                          if isinstance(payload.get("error_code"), str):
+                              error_code = payload["error_code"]
+                  except Exception:
+                      pass
+                  record = {
+                      "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(
+                          timespec="milliseconds"
+                      ).replace("+00:00", "Z"),
+                      "level": "INFO",
+                      "service": "company-cronjob-trigger",
+                      "event": "trigger.result",
+                      "job": cronjob_name,
+                      "namespace": namespace,
+                      "run_id": run_id,
+                      "idempotency_key": idempotency_key,
+                      "trigger_type": trigger_type,
+                      "http_status": http_status,
+                      "status": status,
+                      "duration_ms": duration_ms,
+                      "error_code": error_code,
+                  }
+                  print(json.dumps(record, separators=(",", ":"), ensure_ascii=False))
+                  succeeded = http_status in (200, 202) and status != "FAILED"
+                  sys.exit(0 if succeeded else 1)
+              env:
+                - name: COMPANY_SCHEDULER_TRIGGER_TOKEN
+                  valueFrom:
+                    secretKeyRef:
+                      name: {{ .Values.runtimeSecretName }}
+                      key: COMPANY_SCHEDULER_TRIGGER_TOKEN
+                - name: POD_NAME
+                  valueFrom: { fieldRef: { fieldPath: metadata.name } }
+                - name: POD_NAMESPACE
+                  valueFrom: { fieldRef: { fieldPath: metadata.namespace } }
+                - name: JOB_NAME
+                  valueFrom: { fieldRef: { fieldPath: "metadata.labels['batch.kubernetes.io/job-name']" } }
+                - name: CRONJOB_NAME
+                  value: {{ $jobName | quote }}
+                - name: TRIGGER_URL
+                  value: {{ $triggerURL | quote }}
+                - name: JOB_SCHEDULE_PERIOD_SECONDS
+                  value: {{ $cron.schedulePeriodSeconds | quote }}
+                - name: HTTP_TIMEOUT_SECONDS
+                  value: {{ $cron.httpTimeoutSeconds | quote }}
+                - name: PYTHONDONTWRITEBYTECODE
+                  value: "1"
+                - name: PYTHONUNBUFFERED
+                  value: "1"
+              resources:
+                requests: { cpu: 10m, memory: 16Mi }
+                limits: { cpu: 100m, memory: 64Mi }
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities: { drop: [ALL] }
+{{- end }}
