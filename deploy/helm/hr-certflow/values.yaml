@@ -42,9 +42,14 @@ images:
 api:
   replicas: 1
   port: 8000
+  # 零停机滚动（Item #319）：先起新 Pod 并等待 Ready，再下线旧 Pod，避免单副本窗口中断。
   strategy:
-    maxSurge: 0
-    maxUnavailable: 1
+    maxSurge: 1
+    maxUnavailable: 0
+  # preStop 先等 Endpoint 摘除（sleep 5s），随后 uvicorn 收到 SIGTERM 优雅退出；
+  # 总宽限 30s 必须覆盖 5s preStop + 在途请求收尾。python:3.12-slim 自带 /bin/sh 与 sleep。
+  terminationGracePeriodSeconds: 30
+  preStopSleepSeconds: 5
   # Kubernetes 探针路径。默认指向 /_internal/healthz —— 该端点精确绕过
   # AUTH_REQUIRED 校验,使 kubelet probe 无 X-HR-Actor 也能通过。
   # 不要改回 /api/v1/health:release 下该端点受 AUTH_REQUIRED 保护,
@@ -62,9 +67,14 @@ api:
 web:
   replicas: 1
   port: 80
+  # 零停机滚动：静态资源服务无本地写状态，先起新 Pod 再下线旧 Pod。
   strategy:
-    maxSurge: 0
-    maxUnavailable: 1
+    maxSurge: 1
+    maxUnavailable: 0
+  # preStop 等 Endpoint 摘除后，nginx 收到 SIGQUIT（frontend/Dockerfile STOPSIGNAL）
+  # 优雅关闭 worker；nginx:1.31-alpine 的 BusyBox 提供 /bin/sh 与 sleep。
+  terminationGracePeriodSeconds: 30
+  preStopSleepSeconds: 5
   resources:
     requests:
       cpu: 50m
@@ -76,9 +86,13 @@ web:
 worker:
   replicas: 1
   concurrency: 2
+  # Celery worker 不挂 PVC/共享 RWO 卷，无单实例约束；先起新 worker 再让旧 worker
+  # 在 SIGTERM 下 warm shutdown 排空在途任务（worker 模板通过 exec 让 celery 成为 PID 1）。
   strategy:
-    maxSurge: 0
-    maxUnavailable: 1
+    maxSurge: 1
+    maxUnavailable: 0
+  # 宽限覆盖在途识别任务：Dify HTTP 单次超时 120s，再留 30s 收尾余量。
+  terminationGracePeriodSeconds: 150
   resources:
     requests:
       cpu: 100m
@@ -89,9 +103,14 @@ worker:
 
 beat:
   replicas: 1
+  # 安全边界（绝不盲改）：Celery beat 是进程内单实例调度器，无 Redis/DB 分布式锁，
+  # 两个 beat 并存会重复投递周期任务。因此保持 maxSurge=0 / maxUnavailable=1
+  # （先停旧再起新，实质 Recreate）；模板以 fail 守卫禁止 replicas>1 或 maxSurge!=0。
   strategy:
     maxSurge: 0
     maxUnavailable: 1
+  # 仅用于 atexit 有界 telemetry flush；beat 调度状态在 /tmp，无持久卷。
+  terminationGracePeriodSeconds: 30
   resources:
     requests:
       cpu: 50m

@@ -33,11 +33,19 @@ spec:
       serviceAccountName: hr-certflow-runtime
       imagePullSecrets:
         {{- toYaml .Values.imagePullSecrets | nindent 8 }}
+      # 零停机滚动：宽限期覆盖 preStop 摘流 + uvicorn SIGTERM 优雅退出。
+      terminationGracePeriodSeconds: {{ .Values.api.terminationGracePeriodSeconds }}
       containers:
         - name: api
           image: "{{ .Values.images.api.repository }}:{{ .Values.images.api.tag }}"
           imagePullPolicy: {{ .Values.images.api.pullPolicy }}
           command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "{{ .Values.api.port }}"]
+          # preStop 先于 SIGTERM 执行：等待 Service Endpoint/iptables 摘除，避免新连接打到
+          # 正在退出的 Pod。python:3.12-slim 自带 /bin/sh 与 sleep。
+          lifecycle:
+            preStop:
+              exec:
+                command: ["/bin/sh", "-c", "sleep {{ .Values.api.preStopSleepSeconds }}"]
           ports:
             - name: http
               containerPort: {{ .Values.api.port }}

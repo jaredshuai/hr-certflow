@@ -36,10 +36,18 @@ spec:
     spec:
       imagePullSecrets:
         {{- toYaml .Values.imagePullSecrets | nindent 8 }}
+      # 零停机滚动：宽限期覆盖 preStop 摘流 + nginx SIGQUIT 优雅退出。
+      terminationGracePeriodSeconds: {{ .Values.web.terminationGracePeriodSeconds }}
       containers:
         - name: web
           image: "{{ .Values.images.web.repository }}:{{ .Values.images.web.tag }}"
           imagePullPolicy: {{ .Values.images.web.pullPolicy }}
+          # preStop 等待 Endpoint 摘除；随后 nginx 按 STOPSIGNAL SIGQUIT 排空连接并退出。
+          # nginx:1.31-alpine 的 BusyBox 提供 /bin/sh 与 sleep。
+          lifecycle:
+            preStop:
+              exec:
+                command: ["/bin/sh", "-c", "sleep {{ .Values.web.preStopSleepSeconds }}"]
           ports:
             - name: http
               containerPort: {{ .Values.web.port }}
