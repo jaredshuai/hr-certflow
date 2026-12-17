@@ -25,4 +25,7 @@ COPY --from=build /app/dist /usr/share/nginx/html
 
 EXPOSE 80
 
+# Pod 终止时 kubelet 默认发 SIGTERM；nginx 需要 SIGQUIT 才会优雅排空连接与 worker。
+STOPSIGNAL SIGQUIT
+
 CMD ["nginx", "-g", "daemon off;"]

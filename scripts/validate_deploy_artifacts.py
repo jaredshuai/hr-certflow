@@ -245,6 +245,36 @@ def validate_chart_defaults(path: Path) -> None:
         f"{path}: SESSION_STORE_URL is credential-bearing and must use a Secret",
     )
 
+    api = payload.get("api") or {}
+    web = payload.get("web") or {}
+    worker = payload.get("worker") or {}
+    beat = payload.get("beat") or {}
+    for name, section in (("api", api), ("web", web), ("worker", worker)):
+        strategy = section.get("strategy") or {}
+        require(
+            str(strategy.get("maxSurge")) == "1"
+            and str(strategy.get("maxUnavailable")) == "0",
+            f"{path}: {name} strategy must be maxSurge=1/maxUnavailable=0 "
+            "for zero-downtime rollout",
+        )
+        require(
+            int(section.get("terminationGracePeriodSeconds") or 0) >= 30,
+            f"{path}: {name}.terminationGracePeriodSeconds must be >= 30",
+        )
+    for name, section in (("api", api), ("web", web)):
+        require(
+            int(section.get("preStopSleepSeconds") or 0) > 0,
+            f"{path}: {name}.preStopSleepSeconds must be > 0",
+        )
+    beat_strategy = beat.get("strategy") or {}
+    require(
+        str(beat.get("replicas")) == "1"
+        and str(beat_strategy.get("maxSurge")) == "0"
+        and str(beat_strategy.get("maxUnavailable")) == "1",
+        f"{path}: beat must stay single-replica maxSurge=0/maxUnavailable=1 "
+        "(celery beat has no distributed lock)",
+    )
+
 
 def validate_helm_templates(chart_dir: Path) -> None:
     helper_path = chart_dir / "templates" / "_helpers.tpl"
@@ -271,6 +301,38 @@ def validate_helm_templates(chart_dir: Path) -> None:
             and "maxUnavailable: {{ .Values." not in text,
             f"{template_path}: strategy values must not be rendered directly",
         )
+
+    for template_name in ("api.yaml", "web.yaml"):
+        template_path = chart_dir / "templates" / template_name
+        text = template_path.read_text(encoding="utf-8")
+        require(
+            "lifecycle:" in text and "preStop:" in text,
+            f"{template_path}: must define a preStop lifecycle hook",
+        )
+        require(
+            "terminationGracePeriodSeconds:" in text,
+            f"{template_path}: must render terminationGracePeriodSeconds",
+        )
+        require(
+            'command: ["/bin/sh", "-c", "sleep {{ .Values.' in text,
+            f"{template_path}: preStop must sleep through /bin/sh",
+        )
+
+    for template_name in ("worker.yaml", "beat.yaml"):
+        template_path = chart_dir / "templates" / template_name
+        text = template_path.read_text(encoding="utf-8")
+        require(
+            "terminationGracePeriodSeconds:" in text,
+            f"{template_path}: must render terminationGracePeriodSeconds",
+        )
+
+    beat_path = chart_dir / "templates" / "beat.yaml"
+    beat_text = beat_path.read_text(encoding="utf-8")
+    require(
+        "beat.strategy.maxSurge must stay 0" in beat_text
+        and "beat.replicas must stay 1" in beat_text,
+        f"{beat_path}: must fail closed when beat replicas/surge would double-schedule",
+    )
 
 
 def main() -> int:

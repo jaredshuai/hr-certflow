@@ -19,6 +19,30 @@ Infra side owns:
 
 Do not commit Redis URLs, passwords, kubeconfigs, tokens, webhook URLs, SMTP passwords, or other runtime secrets to this repository.
 
+## Rollout and Restart Semantics
+
+The chart keeps each workload's rollout policy aligned with its runtime state:
+
+- **api / web**: `RollingUpdate` with `maxSurge: 1, maxUnavailable: 0`, a
+  `preStop` `sleep 5` hook, and `terminationGracePeriodSeconds: 30`. New pods
+  must become Ready before old pods terminate; `preStop` lets Service endpoints
+  drain before SIGTERM (uvicorn) or SIGQUIT (nginx via the frontend Dockerfile
+  `STOPSIGNAL`) runs.
+- **worker**: no PVC/RWO volume is mounted. `RollingUpdate` `1/0` with
+  `terminationGracePeriodSeconds: 150` starts a replacement worker first while
+  the old worker receives SIGTERM and performs Celery warm shutdown for in-flight
+  tasks (Dify HTTP timeout is 120s).
+- **beat**: Celery beat has no distributed lock and writes its schedule only to
+  ephemeral `/tmp`. It stays single-replica with `maxSurge: 0,
+  maxUnavailable: 1` (stop-then-start), and the template fails closed if
+  `beat.replicas > 1` or `beat.strategy.maxSurge != 0`, preventing duplicate
+  periodic dispatch.
+
+Before promoting, confirm the target namespace ResourceQuota has room for one
+surge pod each for api, web, and worker. The current dev/release quotas
+accommodate simultaneous surge pods well under their hard limits, and the chart
+declares no PersistentVolumeClaims.
+
 ## Normal Dev Promotion
 
 Use dev first for every deployable change.

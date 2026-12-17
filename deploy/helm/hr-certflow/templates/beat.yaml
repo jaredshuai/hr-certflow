@@ -1,3 +1,10 @@
+{{- /* 防双跑守卫：Celery beat 无分布式锁，只允许单实例且禁止 surge。 */ -}}
+{{- if ne (toString .Values.beat.strategy.maxSurge) "0" -}}
+{{- fail "beat.strategy.maxSurge must stay 0: celery beat has no distributed lock; surge would run two beat pods and duplicate scheduled tasks" -}}
+{{- end -}}
+{{- if gt (int .Values.beat.replicas) 1 -}}
+{{- fail "beat.replicas must stay 1: celery beat has no distributed lock; two beat pods would duplicate scheduled tasks" -}}
+{{- end -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -7,6 +14,9 @@ metadata:
     app.kubernetes.io/component: beat
 spec:
   replicas: {{ .Values.beat.replicas }}
+  # 安全边界：单实例 Celery beat（schedule 仅写 Pod /tmp，无分布式锁）。
+  # 必须保持 maxSurge=0 / maxUnavailable=1 先停旧再起新；严禁 maxSurge=1 造成双 beat
+  # 重复派单。上面的 fail 守卫阻止误改。
   strategy:
     type: RollingUpdate
     rollingUpdate:
@@ -27,6 +37,7 @@ spec:
       serviceAccountName: hr-certflow-runtime
       imagePullSecrets:
         {{- toYaml .Values.imagePullSecrets | nindent 8 }}
+      terminationGracePeriodSeconds: {{ .Values.beat.terminationGracePeriodSeconds }}
       containers:
         - name: beat
           image: "{{ .Values.images.api.repository }}:{{ .Values.images.api.tag }}"
