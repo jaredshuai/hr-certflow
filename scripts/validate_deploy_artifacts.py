@@ -274,6 +274,20 @@ def validate_chart_defaults(path: Path) -> None:
         f"{path}: beat must stay single-replica maxSurge=0/maxUnavailable=1 "
         "(celery beat has no distributed lock)",
     )
+    cert_cronjob = payload.get("certificateExpiryCronJob") or {}
+    require(
+        str(cert_cronjob.get("enabled")).lower() == "false",
+        f"{path}: certificateExpiryCronJob.enabled must default to false",
+    )
+    require(
+        str(payload.get("certExpiryCronJobExternalEnabled")).lower() == "false",
+        f"{path}: certExpiryCronJobExternalEnabled must default to false",
+    )
+    trigger_image = (cert_cronjob.get("trigger") or {}).get("image") or {}
+    require(
+        trigger_image.get("repository") and trigger_image.get("tag"),
+        f"{path}: certificateExpiryCronJob.trigger.image repository/tag are required",
+    )
 
 
 def validate_helm_templates(chart_dir: Path) -> None:
@@ -333,6 +347,20 @@ def validate_helm_templates(chart_dir: Path) -> None:
         and "beat.replicas must stay 1" in beat_text,
         f"{beat_path}: must fail closed when beat replicas/surge would double-schedule",
     )
+
+    cert_cronjob_path = chart_dir / "templates" / "certificate-expiry-cronjob.yaml"
+    require(
+        cert_cronjob_path.exists(),
+        f"{cert_cronjob_path}: missing managed CertificateExpiry CronJob template",
+    )
+    for template_path in sorted((chart_dir / "templates").iterdir()):
+        if not template_path.is_file():
+            continue
+        text = template_path.read_text(encoding="utf-8")
+        require(
+            "kind: NetworkPolicy" not in text,
+            f"{template_path}: business chart must not render NetworkPolicy (infra-owned)",
+        )
 
 
 def main() -> int:

@@ -5,7 +5,22 @@ from datetime import date, datetime
 from enum import Enum as PythonEnum
 from typing import Any
 
-from sqlalchemy import Boolean, Date, DateTime, Enum, ForeignKey, Index, Integer, Numeric, String, Text, text
+from sqlalchemy import (
+    BigInteger,
+    Boolean,
+    CheckConstraint,
+    Date,
+    DateTime,
+    Enum,
+    ForeignKey,
+    Index,
+    Integer,
+    Numeric,
+    String,
+    Text,
+    UniqueConstraint,
+    text,
+)
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -304,6 +319,69 @@ class Feedback(TimestampMixin, Base):
 
     reminder_task: Mapped[ReminderTask] = relationship(back_populates="feedback_items")
     employee_certificate: Mapped[EmployeeCertificate] = relationship()
+
+
+class SchedulerJobRun(TimestampMixin, Base):
+    """Business-PG idempotency and execution ledger for the managed CronJob contract."""
+
+    __tablename__ = "scheduler_job_run"
+    __table_args__ = (
+        UniqueConstraint("job_name", "idempotency_key", name="scheduler_job_run_key"),
+        UniqueConstraint("run_id", name="scheduler_job_run_id_key"),
+        CheckConstraint("env IN ('dev', 'release')", name="scheduler_job_run_env_check"),
+        CheckConstraint(
+            "trigger_type IN ('scheduled', 'manual')",
+            name="scheduler_job_run_trigger_type_check",
+        ),
+        CheckConstraint(
+            "status IN ('PENDING', 'RUNNING', 'SUCCEEDED', 'FAILED', 'SKIPPED')",
+            name="scheduler_job_run_status_check",
+        ),
+        CheckConstraint(
+            "duration_ms IS NULL OR duration_ms >= 0",
+            name="scheduler_job_run_duration_check",
+        ),
+        Index("scheduler_job_run_recent_idx", "job_name", "scheduled_at"),
+        Index("scheduler_job_run_active_idx", "status", "lease_expires_at"),
+        Index(
+            "scheduler_job_run_failed_idx",
+            "job_name",
+            "finished_at",
+            postgresql_where=text("status = 'FAILED'"),
+        ),
+        Index(
+            "scheduler_job_run_single_flight_idx",
+            "job_name",
+            unique=True,
+            postgresql_where=text("status = 'RUNNING'"),
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    job_name: Mapped[str] = mapped_column(Text, nullable=False)
+    system_name: Mapped[str] = mapped_column(Text, nullable=False)
+    env: Mapped[str] = mapped_column(Text, nullable=False)
+    trigger_type: Mapped[str] = mapped_column(Text, nullable=False)
+    idempotency_key: Mapped[str] = mapped_column(Text, nullable=False)
+    run_id: Mapped[str] = mapped_column(Text, nullable=False)
+    scheduled_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    status: Mapped[str] = mapped_column(Text, default="PENDING", nullable=False)
+    attempt: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    lease_owner: Mapped[str | None] = mapped_column(Text)
+    lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    duration_ms: Mapped[int | None] = mapped_column(Integer)
+    http_status: Mapped[int | None] = mapped_column(Integer)
+    error_code: Mapped[str | None] = mapped_column(Text)
+    error_message: Mapped[str | None] = mapped_column(Text)
+    summary: Mapped[dict[str, Any]] = mapped_column(
+        JSONB,
+        default=dict,
+        server_default=text("'{}'::jsonb"),
+        nullable=False,
+    )
+    request_digest: Mapped[str | None] = mapped_column(Text)
 
 
 class AuditLog(Base):

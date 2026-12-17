@@ -74,6 +74,15 @@ class Settings(BaseSettings):
     otel_exporter_otlp_traces_endpoint: str = ""
     otel_deployment_environment: str = ""
     auth_required: bool = False
+    # Managed k3s CronJob (Item #318): when true, Celery Beat stops scheduling
+    # the daily certificate expiry scan because the external CronJob triggers it.
+    cert_expiry_cronjob_external_enabled: bool = False
+    # CronJob metadata.name; the trigger validates X-CronJob-Name against it.
+    company_scheduler_job_name: str = "hr-certflow-certificate-expiry-scan"
+    # Runtime secret only; blank keeps the internal trigger fail-closed.
+    company_scheduler_trigger_token: str = ""
+    # Injected by the Helm chart; when blank the namespace suffix is validated.
+    pod_namespace: str = ""
     # AUTH_REQUIRED=false 时（仅 local/dev）所有请求都记在这个固定操作人名下，请求无法覆盖。
     dev_operator_name: str = Field(default="dev-unauthenticated", min_length=1, max_length=128)
 

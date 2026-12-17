@@ -5,6 +5,18 @@ metadata:
   labels:
     {{- include "hr-certflow.labels" . | nindent 4 }}
 data:
+  {{- $externalEnabled := include "hr-certflow.certExpiryExternalEnabled" . | trim }}
   {{- range $key, $value := .Values.config }}
+  {{- if ne $key "CERT_EXPIRY_CRONJOB_EXTERNAL_ENABLED" }}
   {{ $key }}: {{ $value | quote }}
+  {{- end }}
+  {{- end }}
+  {{- if and (eq $externalEnabled "true") (not .Values.certificateExpiryCronJob.enabled) }}
+  {{- fail "certExpiryCronJobExternalEnabled=true requires certificateExpiryCronJob.enabled=true to provide the external CronJob" }}
+  {{- end }}
+  {{- if or (eq $externalEnabled "true") (hasKey .Values.config "CERT_EXPIRY_CRONJOB_EXTERNAL_ENABLED") }}
+  CERT_EXPIRY_CRONJOB_EXTERNAL_ENABLED: {{ $externalEnabled | quote }}
+  {{- end }}
+  {{- if .Values.certificateExpiryCronJob.enabled }}
+  COMPANY_SCHEDULER_JOB_NAME: {{ include "hr-certflow.certExpiryCronJobName" . | quote }}
   {{- end }}

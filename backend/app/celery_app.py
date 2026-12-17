@@ -75,15 +75,7 @@ def get_celery_app() -> Celery:
         broker_connection_retry_on_startup=True,
     )
 
-    app.conf.beat_schedule = {
-        f"{settings.resolved_celery_namespace}:daily-certificate-expiry-scan": {
-            "task": "app.tasks.reminders.scan_certificate_expiry",
-            "schedule": crontab(hour=8, minute=0),
-            "options": {
-                "queue": queue,
-                "routing_key": routing_key,
-            },
-        },
+    beat_schedule = {
         f"{settings.resolved_celery_namespace}:fail-stale-parsing-documents": {
             "task": "app.tasks.documents.fail_stale_parsing_documents",
             "schedule": crontab(minute="*/10"),
@@ -93,6 +85,19 @@ def get_celery_app() -> Celery:
             },
         },
     }
+    # Item #318: a managed k3s CronJob calls the internal trigger instead of
+    # Celery Beat. Keep the default false for backward compatibility; when the
+    # external trigger is enabled, do not register the in-process schedule.
+    if not settings.cert_expiry_cronjob_external_enabled:
+        beat_schedule[f"{settings.resolved_celery_namespace}:daily-certificate-expiry-scan"] = {
+            "task": "app.tasks.reminders.scan_certificate_expiry",
+            "schedule": crontab(hour=8, minute=0),
+            "options": {
+                "queue": queue,
+                "routing_key": routing_key,
+            },
+        }
+    app.conf.beat_schedule = beat_schedule
 
     return app
 

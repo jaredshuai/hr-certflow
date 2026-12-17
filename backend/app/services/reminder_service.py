@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import threading
 from collections.abc import Sequence
 from datetime import UTC, date, datetime, timedelta
 from uuid import UUID
@@ -7,6 +8,7 @@ from uuid import UUID
 from sqlalchemy import or_, select
 from sqlalchemy.orm import Session, selectinload
 
+from app.core.cancellation import ensure_not_cancelled
 from app.core.config import Settings
 from app.core.telemetry import business_span
 from app.domain.enums import CertificateStatus, EmploymentStatus, ReminderEventType, ReminderTaskStatus
@@ -132,9 +134,12 @@ def dispatch_due_reminder_notifications(
     settings: Settings,
     *,
     today: date | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> int:
     with business_span("reminder.dispatch", {"task.name": "reminder_dispatch"}):
-        return _dispatch_due_reminder_notifications_impl(db, settings, today=today)
+        return _dispatch_due_reminder_notifications_impl(
+            db, settings, today=today, cancel_event=cancel_event
+        )
 
 
 def _dispatch_due_reminder_notifications_impl(
@@ -142,6 +147,7 @@ def _dispatch_due_reminder_notifications_impl(
     settings: Settings,
     *,
     today: date | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> int:
     scan_date = today or datetime.now(UTC).date()
     statement = (
@@ -167,6 +173,7 @@ def _dispatch_due_reminder_notifications_impl(
     router = NotificationRouter(settings)
     sent_or_recorded = 0
     for task in tasks:
+        ensure_not_cancelled(cancel_event)
         stale = stale_task_close_reason(task)
         if stale is not None:
             close_status, close_reason = stale
@@ -196,6 +203,7 @@ def _dispatch_due_reminder_notifications_impl(
             event_type,
             recipients=settings.notification_hr_recipient_list,
         )
+        ensure_not_cancelled(cancel_event)
         results = router.send_to_hr(message, pending_channels)
         now = datetime.now(UTC)
         has_sent = any(result.get("status") == "sent" for result in results)
