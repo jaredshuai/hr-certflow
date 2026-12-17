@@ -28,10 +28,13 @@ MAX_ERROR_MESSAGE_LENGTH = 2000
 _SAFE_ERROR_CODE = re.compile(r"^[A-Z][A-Z0-9_]{2,63}$")
 
 # Keep the default lease, heartbeat and execution budget inside the CronJob's
-# 60-second activeDeadlineSeconds so a crashed attempt can be reclaimed before
-# the controller gives up and reports the day's trigger as successful.
-DEFAULT_LEASE_SECONDS = 45.0
-DEFAULT_LEASE_RENEW_INTERVAL_SECONDS = 10.0
+# 60-second activeDeadlineSeconds and the ~10s Kubernetes Job retry window:
+# heartbeat renews every 2s across the 35s execution cap while a crash lets the
+# 8s lease expire before the replacement Pod retries, so the retry reclaims the
+# LEASE_EXPIRED row instead of receiving 202 SKIPPED and exiting 0.
+DEFAULT_LEASE_SECONDS = 8.0
+DEFAULT_HEARTBEAT_INTERVAL_SECONDS = 2.0
+DEFAULT_LEASE_RENEW_INTERVAL_SECONDS = DEFAULT_HEARTBEAT_INTERVAL_SECONDS
 DEFAULT_EXECUTION_TIMEOUT_SECONDS = 35.0
 DEFAULT_TIMEOUT_JOIN_SECONDS = 2.0
 _RECONCILE_POLL_ATTEMPTS = 10
@@ -147,7 +150,8 @@ class CertificateExpiryScanTriggerService:
         clock: Callable[[], datetime] | None = None,
         scan_session_factory: Callable[[], Any] | None = None,
         lease_seconds: float = DEFAULT_LEASE_SECONDS,
-        lease_renew_interval_seconds: float = DEFAULT_LEASE_RENEW_INTERVAL_SECONDS,
+        lease_renew_interval_seconds: float | None = None,
+        heartbeat_interval_seconds: float | None = None,
         execution_timeout_seconds: float = DEFAULT_EXECUTION_TIMEOUT_SECONDS,
         timeout_join_seconds: float = DEFAULT_TIMEOUT_JOIN_SECONDS,
     ) -> None:
@@ -163,11 +167,21 @@ class CertificateExpiryScanTriggerService:
         self._scan_session_factory = scan_session_factory or SessionLocal
         self._clock = clock or (lambda: datetime.now(UTC))
         self.lease_seconds = max(0.001, float(lease_seconds))
+        if lease_renew_interval_seconds is None:
+            lease_renew_interval_seconds = (
+                heartbeat_interval_seconds
+                if heartbeat_interval_seconds is not None
+                else DEFAULT_HEARTBEAT_INTERVAL_SECONDS
+            )
         self.lease_renew_interval_seconds = max(0.0, float(lease_renew_interval_seconds))
         self.execution_timeout_seconds = max(0.001, float(execution_timeout_seconds))
         self.timeout_join_seconds = max(0.0, float(timeout_join_seconds))
         self.lease_owner = f"hr-certflow-api-{uuid.uuid4().hex[:8]}"
         self._execution_lock = _execution_lock_for(self.job_name)
+
+    @property
+    def heartbeat_interval_seconds(self) -> float:
+        return self.lease_renew_interval_seconds
 
     def _now(self) -> datetime:
         now = self._clock()

@@ -565,11 +565,13 @@ def test_expired_running_lease_is_recovered_before_new_claim() -> None:
 
 def test_default_lease_heartbeat_and_timeout_fit_cronjob_budget() -> None:
     service = CertificateExpiryScanTriggerService(_settings(), store=FakeStore(), execute_fn=Counter().execute)
-    assert service.lease_seconds == 45.0
-    assert service.lease_renew_interval_seconds == 10.0
+    assert service.lease_seconds == 8.0
+    assert service.lease_seconds < 10.0
+    assert service.heartbeat_interval_seconds == 2.0
+    assert service.lease_renew_interval_seconds == 2.0
+    assert service.heartbeat_interval_seconds * 3 <= service.lease_seconds
     assert service.execution_timeout_seconds == 35.0
-    assert service.lease_renew_interval_seconds < service.lease_seconds
-    assert service.execution_timeout_seconds < service.lease_seconds < 60.0
+    assert service.execution_timeout_seconds > service.lease_seconds
 
 
 def test_live_running_lease_same_key_returns_202_skipped() -> None:
