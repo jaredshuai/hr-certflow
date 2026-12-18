@@ -42,6 +42,10 @@ updates:
       backend-dependencies:
         patterns:
           - "*"
+    ignore:
+      - dependency-name: "mutmut"
+        versions:
+          - ">=3"
     open-pull-requests-limit: 5
 
   - package-ecosystem: "docker"
