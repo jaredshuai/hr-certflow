@@ -37,7 +37,7 @@ jobs:
         with:
           python-version: "3.12"
 
-      - uses: astral-sh/setup-uv@v9.0.0
+      - uses: astral-sh/setup-uv@v10.4.2
 
       # backend/tests 里的 Helm 渲染测试（glitchtip release 回退等）需要 helm CLI；
       # 未安装时这些用例按 skip 处理，装上后 CI 才真正执行它们。
