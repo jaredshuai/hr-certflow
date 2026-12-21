@@ -57,7 +57,7 @@ jobs:
           fi
 
       - name: Set up kubectl
-        uses: azure/setup-kubectl@v5.1.0
+        uses: azure/setup-kubectl@v5.2.0
         timeout-minutes: 5
 
       - name: Resolve smoke metadata

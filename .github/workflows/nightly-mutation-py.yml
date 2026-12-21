@@ -48,14 +48,14 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       # 基线工具、issue 创建工具是 Node 程序（.mjs，要求 Node.js 24+）
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@v7
         with:
           node-version: "24"
 
-      - uses: astral-sh/setup-uv@v8.1.0
+      - uses: astral-sh/setup-uv@v10.4.2
 
       # mutmut<3 装在 backend 的 uv 虚拟环境里（pyproject 的 mutation extra）。
       # 日常 uv sync --extra dev 不会安装它，也不会影响 CI / 镜像构建。
@@ -134,7 +134,7 @@ jobs:
       # 即便中途失败也上传本轮全部报告，便于排查；路径不存在时只告警不失败
       - name: Upload mutation reports
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: mutation-reports-py
           path: |
