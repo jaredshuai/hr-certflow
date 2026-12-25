@@ -27,7 +27,7 @@ from __future__ import annotations
 import logging
 import os
 import threading
-from collections.abc import Iterator, Mapping
+from collections.abc import Generator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, cast
@@ -334,7 +334,7 @@ def mark_span_error(span: Any | None) -> None:
 def _active_business_span(
     name: str,
     attributes: Mapping[str, Any],
-) -> Iterator[Any | None]:
+) -> Generator[Any | None, None, None]:
     from opentelemetry.trace import Status, StatusCode
 
     tracer = _STATE.tracer

@@ -8,7 +8,9 @@ dependencies = [
     "boto3>=1.43.4",
     "celery[redis]>=5.6.3",
     "email-validator>=2.2.0",
-    "fastapi>=0.115.0",
+    # 0.138 起提供 iter_route_contexts / RouteContext：include_router 惰性展开后，
+    # 路由枚举与生效路径（metrics route 标签）都依赖它。
+    "fastapi>=0.138.0",
     "httpx>=0.27.2",
     "jxccs-access[redis]",
     "psycopg[binary]>=3.3.4",

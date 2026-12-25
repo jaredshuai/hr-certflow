@@ -1,0 +1,13 @@
+# 仓库根的 ruff 配置只管 backend/ 之外的 Python（目前是 scripts/）。
+# backend/** 按就近原则仍由 backend/pyproject.toml 的 [tool.ruff] 管，互不影响。
+#
+# CI 与 .githooks/pre-commit 都会 lint scripts/，但 scripts/ 此前没有任何项目配置，
+# 只是落在 ruff 内置默认规则集上。ruff 0.17 起该默认集大幅扩容（E4/E7/E9/F 之外新增
+# 数百条），CI 随之凭空多出报错。这里把原有契约显式钉住，CI 不再随工具默认值漂移。
+# 若要让 scripts/ 对齐 backend 的 E/F/I/UP/B，需单独决定并同步改代码，不在依赖升级里顺手做。
+
+line-length = 120
+target-version = "py312"
+
+[lint]
+select = ["E4", "E7", "E9", "F"]

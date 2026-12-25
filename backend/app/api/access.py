@@ -152,7 +152,7 @@ def require_permission(
         )
 
     # 路由契约测试据此识别 PEP 依赖并核对权限点登记（见 backend/tests/test_route_pep_contract.py）。
-    dependency.pep_permission = permission  # ty: ignore[unresolved-attribute]
+    dependency.pep_permission = permission  # ty: ignore[missing-attribute]
     return dependency
 
 
