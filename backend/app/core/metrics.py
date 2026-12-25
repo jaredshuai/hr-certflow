@@ -13,9 +13,10 @@ import ipaddress
 import os
 import sys
 import time
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Sequence
 from typing import Any
 
+from fastapi.routing import iter_route_contexts
 from prometheus_client import (
     CONTENT_TYPE_PLAIN_0_0_4,
     CollectorRegistry,
@@ -34,6 +35,7 @@ from prometheus_client.openmetrics.exposition import (
 )
 from prometheus_client.registry import Collector
 from sqlalchemy import Engine, event
+from starlette.routing import BaseRoute
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.core.config import Settings
@@ -85,6 +87,7 @@ def install_metrics(app: Any, settings: Settings) -> None:
     app.state.metrics_registry = registry
     app.add_middleware(
         MetricsMiddleware,
+        routes=app.routes,
         registry=registry,
         requests=requests,
         duration=duration,
@@ -113,6 +116,7 @@ class MetricsMiddleware:
         self,
         app: ASGIApp,
         *,
+        routes: Sequence[BaseRoute],
         registry: CollectorRegistry,
         requests: Counter,
         duration: Histogram,
@@ -120,11 +124,37 @@ class MetricsMiddleware:
         trusted: tuple[_Network, ...],
     ) -> None:
         self.app = app
+        self.routes = routes
         self.registry = registry
         self.requests = requests
         self.duration = duration
         self.allowed = allowed
         self.trusted = trusted
+        self.route_templates: dict[int, str] = {}
+
+    def _route_label(self, scope: Scope) -> str:
+        """Effective route template of the matched route, or ``UNMATCHED``.
+
+        FastAPI's lazy ``include_router`` leaves the sub-router's own route in
+        ``scope["route"]``, whose ``path`` carries none of the include prefixes
+        (``/health`` instead of ``/api/v1/health``). The effective templates
+        come from ``iter_route_contexts``; they are indexed on first sight of
+        an unknown route, so the hot path is a dict lookup.
+        """
+        route = scope.get("route")
+        path = getattr(route, "path", None)
+        if not isinstance(path, str) or not path.startswith("/"):
+            return UNMATCHED_ROUTE
+        template = self.route_templates.get(id(route))
+        if template is None:
+            templates: dict[int, str] = {}
+            for context in iter_route_contexts(self.routes):
+                context_path = context.path
+                if context_path:
+                    templates[id(context.original_route)] = context_path
+            self.route_templates = templates
+            template = templates.get(id(route), path)
+        return template
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
@@ -147,7 +177,7 @@ class MetricsMiddleware:
             await self.app(scope, receive, wrapped)
         finally:
             method = _method_label(str(scope.get("method", "")))
-            route = _route_label(scope)
+            route = self._route_label(scope)
             self.requests.labels(method, route, _status_class(status)).inc()
             elapsed = time.perf_counter() - started
             trace_id = current_sampled_trace_id_hex()
@@ -395,14 +425,6 @@ def _address_in(address: str, networks: tuple[_Network, ...]) -> bool:
     except ValueError:
         return False
     return any(ip in network for network in networks)
-
-
-def _route_label(scope: Mapping[str, Any]) -> str:
-    route = scope.get("route")
-    path = getattr(route, "path", None)
-    if isinstance(path, str) and path.startswith("/"):
-        return path
-    return UNMATCHED_ROUTE
 
 
 def _method_label(method: str) -> str:

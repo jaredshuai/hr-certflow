@@ -20,7 +20,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from fastapi.routing import APIRoute
+from fastapi.routing import APIRoute, RouteContext, iter_route_contexts
 
 from app.api.router import api_router
 
@@ -40,8 +40,18 @@ def _route_pep_permissions(route: APIRoute) -> list[str]:
     return permissions
 
 
-def _api_routes() -> list[APIRoute]:
-    return [route for route in api_router.routes if isinstance(route, APIRoute)]
+def _api_routes() -> list[tuple[RouteContext, APIRoute]]:
+    """生效路径与原始路由。
+
+    FastAPI 的 include_router 惰性展开：api_router.routes 里是 _IncludedRouter 而非平铺的
+    APIRoute，直接按 APIRoute 过滤会得到空集。iter_route_contexts 是公开入口，path 带 include 前缀。
+    """
+    routes: list[tuple[RouteContext, APIRoute]] = []
+    for context in iter_route_contexts(api_router.routes):
+        original = context.original_route
+        if isinstance(original, APIRoute):
+            routes.append((context, original))
+    return routes
 
 
 def _load_manifest() -> dict[str, Any]:
@@ -54,8 +64,8 @@ def test_every_business_route_declares_pep() -> None:
 
     missing = [
         route.path
-        for route in routes
-        if route.path not in PEP_EXEMPT_PATHS and not _route_pep_permissions(route)
+        for route, original in routes
+        if route.path not in PEP_EXEMPT_PATHS and not _route_pep_permissions(original)
     ]
     assert not missing, (
         f"以下业务路由未挂 require_permission（新增路由请加 dependencies="
@@ -65,7 +75,7 @@ def test_every_business_route_declares_pep() -> None:
 
 def test_exempt_paths_still_exist_and_stay_small() -> None:
     # 豁免清单本身也要被约束：路径必须真实存在，防止拼写错误悄悄扩大豁免面。
-    paths = {route.path for route in _api_routes()}
+    paths = {route.path for route, _ in _api_routes()}
     assert PEP_EXEMPT_PATHS <= paths, f"豁免清单里有不存在的路径：{PEP_EXEMPT_PATHS - paths}"
     # 集合必须逐项等于审计过的豁免清单：把任何既有业务路径加进来都会让这条断言失败，
     # 新增豁免必须显式改这里（并说明为何无资源语义），不能悄悄绕过 PEP 契约。
@@ -85,8 +95,8 @@ def test_every_route_permission_is_granted_by_a_declared_role() -> None:
         granted_by_roles |= set(role["permissions"])
 
     used: set[str] = set()
-    for route in _api_routes():
-        used.update(_route_pep_permissions(route))
+    for _, original in _api_routes():
+        used.update(_route_pep_permissions(original))
     ungranted = used - granted_by_roles
     assert not ungranted, (
         f"以下权限点挂在路由上，但没有任何 manifest 角色授予（既有角色访问会 403）：{sorted(ungranted)}"
@@ -131,8 +141,8 @@ def test_every_route_permission_is_registered_in_manifest() -> None:
     registered = {permission["id"] for permission in manifest["permissions"]}
 
     used: set[str] = set()
-    for route in _api_routes():
-        used.update(_route_pep_permissions(route))
+    for _, original in _api_routes():
+        used.update(_route_pep_permissions(original))
 
     assert used, "应能从路由上采到权限点，采不到说明 PEP 标记失效"
     unregistered = used - registered
