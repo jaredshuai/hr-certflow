@@ -7,7 +7,7 @@ from datetime import date, datetime
 from typing import Any
 
 import httpx
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, field_validator
 
 from app.core.config import Settings
 from app.core.telemetry import business_span
@@ -197,40 +197,12 @@ def _clean_confidence(value: Any) -> float | None:
     return confidence
 
 
-class DifyCertificateOutput(BaseModel):
-    """Dify 提取结果整体模型. certificates[] 是核心,文档级字段为辅助 metadata."""
-    model_config = ConfigDict(extra="ignore")
-
-    certificates: list[DifyCertificateItem] = Field(default_factory=list)
-    raw_text: str | None = None
-    suspicious_points: list[str] = Field(default_factory=list)
-    model_name: str | None = None
-    confidence: float | None = None
-
-    @field_validator("raw_text", mode="before")
-    @classmethod
-    def clean_raw_text(cls, value: Any) -> str | None:
-        return _text_or_none(value, max_length=20000)
-
-    @field_validator("suspicious_points", mode="before")
-    @classmethod
-    def clean_suspicious_points(cls, value: Any) -> list[str]:
-        return _clean_suspicious_points(value)
-
-    @field_validator("confidence", mode="before")
-    @classmethod
-    def clean_confidence(cls, value: Any) -> float | None:
-        return _clean_confidence(value)
-
-
-# ---- 转换 / 归一化 -----------------------------------------------------
-
 def _extract_mapping(value: Any) -> dict[str, Any]:
     """递归展开 Dify wrapper keys (outputs/data/result/...),保留所有字段.
 
-    外层字段优先于内层同名字段. 不再过滤字段——多余的 key 会在
-    DifyCertificateOutput (extra='ignore') 验证时被丢弃,而 certificates[]
-    数组里的 flat 项 (holder_name 等) 需要被保留到 _resolve_certificate_items.
+    外层字段优先于内层同名字段. 不再过滤字段——证书项里多余的 key 会在
+    DifyCertificateItem (extra='ignore') 验证时被丢弃,文档级元数据仅由
+    normalize_dify_outputs 显式白名单提取.
     """
     parsed = _parse_json_like(value)
     if not isinstance(parsed, dict):

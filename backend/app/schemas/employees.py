@@ -3,10 +3,10 @@ from __future__ import annotations
 from datetime import date, datetime
 from uuid import UUID
 
-from pydantic import BaseModel, EmailStr, Field
+from pydantic import BaseModel, EmailStr, Field, ValidationInfo, field_validator
 
 from app.domain.enums import CertificateStatus, DocumentStatus, EmploymentStatus, ReminderTaskStatus, ReviewStatus
-from app.schemas.common import ORMModel
+from app.schemas.common import ORMModel, strip_non_blank
 
 
 class EmployeeCreate(BaseModel):
@@ -18,6 +18,11 @@ class EmployeeCreate(BaseModel):
     phone: str | None = Field(default=None, max_length=64)
     email: EmailStr | None = None
 
+    @field_validator("employee_no", "name")
+    @classmethod
+    def validate_required_text(cls, value: str, info: ValidationInfo) -> str:
+        return strip_non_blank(value, field_label=info.field_name or "field")
+
 
 class EmployeeUpdate(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=128)
@@ -26,6 +31,13 @@ class EmployeeUpdate(BaseModel):
     employment_status: EmploymentStatus | None = None
     phone: str | None = Field(default=None, max_length=64)
     email: EmailStr | None = None
+
+    @field_validator("name")
+    @classmethod
+    def validate_name(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return strip_non_blank(value, field_label="name")
 
 
 class EmployeeRead(ORMModel):

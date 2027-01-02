@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -37,8 +38,8 @@ class AuditLogRead(BaseModel):
 @router.get("", response_model=list[AuditLogRead], dependencies=_VIEW_COLLECTION)
 def list_audit_logs(
     db: Session = Depends(get_db),
-    limit: int = 100,
-    offset: int = 0,
+    limit: Annotated[int, Query(ge=1, le=500)] = 100,
+    offset: Annotated[int, Query(ge=0)] = 0,
     actor_name: str | None = None,
     action: str | None = None,
     resource_type: str | None = None,

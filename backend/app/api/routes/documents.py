@@ -4,9 +4,10 @@ import csv
 import logging
 from datetime import UTC, datetime
 from io import StringIO
+from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import Response
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
@@ -167,8 +168,8 @@ def _load_document_trace_audit_logs(
 )
 def list_documents(
     db: Session = Depends(get_db),
-    limit: int = 100,
-    offset: int = 0,
+    limit: Annotated[int, Query(ge=1, le=500)] = 100,
+    offset: Annotated[int, Query(ge=0)] = 0,
 ) -> list[CertificateDocument]:
     statement = (
         select(CertificateDocument)

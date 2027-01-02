@@ -3,10 +3,10 @@ from __future__ import annotations
 from datetime import date, datetime
 from uuid import UUID
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, ValidationInfo, field_validator
 
 from app.domain.enums import CertificateStatus, FeedbackStatus, ReminderTaskStatus, ReviewStatus
-from app.schemas.common import ORMModel
+from app.schemas.common import ORMModel, strip_non_blank
 from app.schemas.employees import EmployeeRead
 
 
@@ -54,6 +54,11 @@ class CertificateTypeCreate(BaseModel):
     description: str | None = None
     default_reminder_policy: CertificateTypeDefaultReminderPolicyUpsert | None = None
 
+    @field_validator("code", "name")
+    @classmethod
+    def validate_required_text(cls, value: str, info: ValidationInfo) -> str:
+        return strip_non_blank(value, field_label=info.field_name or "field")
+
 
 class CertificateTypeUpdate(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=255)
@@ -62,6 +67,13 @@ class CertificateTypeUpdate(BaseModel):
     force_manual_review: bool | None = None
     description: str | None = None
     default_reminder_policy: CertificateTypeDefaultReminderPolicyUpsert | None = None
+
+    @field_validator("name")
+    @classmethod
+    def validate_name(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return strip_non_blank(value, field_label="name")
 
 
 class CertificateTypeRead(ORMModel):
@@ -109,6 +121,11 @@ class EmployeeCertificateCreate(BaseModel):
     review_date: date | None = None
     status: CertificateStatus = CertificateStatus.ACTIVE
 
+    @field_validator("holder_name")
+    @classmethod
+    def validate_holder_name(cls, value: str) -> str:
+        return strip_non_blank(value, field_label="holder_name")
+
 
 class EmployeeCertificateUpdate(BaseModel):
     employee_id: UUID | None = None
@@ -122,6 +139,13 @@ class EmployeeCertificateUpdate(BaseModel):
     valid_to: date | None = None
     review_date: date | None = None
     status: CertificateStatus | None = None
+
+    @field_validator("holder_name")
+    @classmethod
+    def validate_holder_name(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return strip_non_blank(value, field_label="holder_name")
 
 
 class EmployeeCertificateRead(ORMModel):

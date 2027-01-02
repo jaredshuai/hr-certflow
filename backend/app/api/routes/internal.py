@@ -95,7 +95,7 @@ def validate_trigger_headers(
 ) -> tuple[TriggerRequest | None, str | None]:
     headers = _normalized_headers(raw_headers)
     content_type = _first_header(headers, "content-type")
-    if not content_type or not content_type.lower().startswith("application/json"):
+    if not content_type or content_type.split(";", 1)[0].strip().lower() != "application/json":
         return None, "INVALID_CONTENT_TYPE"
 
     run_id = _first_header(headers, "x-job-run-id")

@@ -104,28 +104,10 @@ class RequestContextMiddleware:
             or request.url.path in internal.INTERNAL_TOKEN_AUTH_PATHS
         )
         if not context.actor_name and not auth_bypassed:
-            response = {
-                "type": "http.response.start",
-                "status": 401,
-                "headers": [
-                    (b"content-type", b"application/json"),
-                    (REQUEST_ID_HEADER.lower().encode(), context.request_id.encode()),
-                ],
-            }
-            await send(response)
-            await send({
-                "type": "http.response.body",
-                "body": json.dumps({"detail": "Authenticated actor required"}).encode(),
-            })
+            await _send_json(send, 401, {"detail": "Authenticated actor required"}, context.request_id)
             return
 
-        async def send_with_request_id(message: Message) -> None:
-            if message["type"] == "http.response.start":
-                headers = MutableHeaders(scope=message)
-                headers[REQUEST_ID_HEADER] = context.request_id
-            await send(message)
-
-        await self.app(scope, receive, send_with_request_id)
+        await self.app(scope, receive, _with_request_id(send, context.request_id))
 
 
 def _with_request_id(send: Send, request_id: str) -> Send:

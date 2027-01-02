@@ -36,12 +36,6 @@ export function outputText(
   return typeof value === 'string' && value.trim() ? value : undefined;
 }
 
-/** 从单条证书项中读取字段 */
-export function itemText(item: ExtractedCertificate | undefined, key: keyof ExtractedCertificate): string | undefined {
-  const value = item?.[key];
-  return typeof value === 'string' && value.trim() ? value : undefined;
-}
-
 export function extractionSuspiciousPoints(output: Record<string, unknown> | undefined): string[] {
   const value = output?.suspicious_points;
   if (!Array.isArray(value)) return [];
@@ -70,22 +64,6 @@ export function buildExtractionQuality(output: Record<string, unknown> | undefin
     presentDateLabels: presentDateFields.map((field) => fieldLabels[field]),
     suspiciousPoints,
     certCount,
-  };
-}
-
-/** 单条证书项的完整度检查 */
-export function buildItemQuality(item: ExtractedCertificate | undefined) {
-  const missingFields = requiredFields.filter((field) => !hasValue(item?.[field]));
-  const presentDateFields = dateFields.filter((field) => hasValue(item?.[field]));
-  const missingDateGroup = presentDateFields.length === 0;
-  const missingLabels = [
-    ...missingFields.map((field) => fieldLabels[field]),
-    ...(missingDateGroup ? ['至少一个日期'] : []),
-  ];
-  return {
-    complete: missingLabels.length === 0,
-    missingLabels,
-    presentDateLabels: presentDateFields.map((field) => fieldLabels[field]),
   };
 }
 

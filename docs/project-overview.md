@@ -66,7 +66,7 @@ graph TB
 
 ## 二、领域模型图（ER）
 
-系统的核心是**一张证书从录入到作废的生命周期**。11 个实体围绕这条主线协作。
+系统的核心是**一张证书从录入到作废的生命周期**。11 个核心业务实体围绕这条主线协作（另含可选托管 CronJob 的幂等执行台账 `scheduler_job_run`，共 12 张 PostgreSQL 表）。
 
 ```mermaid
 erDiagram
@@ -262,36 +262,37 @@ flowchart TD
 
 ```mermaid
 flowchart LR
-    BEAT["Celery Beat<br/>每日 8:00"] --> SCAN["scan_certificate_expiry"]
-    SCAN --> GEN["按 ReminderPolicy 生成 ReminderTask<br/>idempotency_key = 证ID:策略:到期日:提前天数<br/>(已存在则跳过)"]
+    BEAT["Celery Beat 每日 8:00<br/>(或可选托管 CronJob 触发)"] --> SCAN["run_certificate_expiry_scan"]
+    SCAN --> GEN["刷新到期状态并按 ReminderPolicy 建任务<br/>idempotency_key = 证ID:到期日<br/>(每证每到期周期唯一)"]
     GEN --> DISP["dispatch"]
     DISP --> DEDUP["按事件窗口+渠道去重<br/>同事件同渠道当天已成功 → 跳过"]
     DEDUP --> SEND["发企微/飞书/钉钉/邮件"]
     SEND --> EVT["写 ReminderEvent"]
     EVT --> FB{HR 有反馈?}
-    FB -->|"标记已处理/误报/续证中"| CLOSE["ReminderTask → CLOSED"]
+    FB -->|"已续证/无需处理/离职/忽略"| CLOSE["ReminderTask → RESOLVED/CLOSED"]
     FB -->|无| OPEN["保持 OPEN, 等下轮"]
-    CERT_NEW["HR 录入续证新证书"] --> AUTO_CLOSE["replace_active_certificates<br/>自动关闭旧证书的 OPEN 提醒"]
+    CERT_NEW["HR 录入续证新证书"] --> AUTO_CLOSE["replace_active_certificates<br/>自动闭环旧证书的 OPEN 提醒"]
     AUTO_CLOSE --> CLOSE
 
     classDef beat fill:#e6f4ea,stroke:#00684a
     class BEAT,SCAN,GEN beat
 ```
 
-**幂等设计的两个关键：**
-- `idempotency_key` 确定性生成 → 同一证书同一策略同一天不会重复建任务
+**幂等设计的三个关键：**
+- `idempotency_key` 确定性生成（`{certificate_id}:{valid_to}`，兼容历史四段格式）+ `uq_reminder_task_one_open_per_certificate` 部分唯一索引 → 每条持证记录每个有效期至只建一件提醒任务
 - `uq_reminder_event_success_once_per_day` 部分唯一索引 → 同事件同渠道当天成功事件唯一
+- 启用 `CERT_EXPIRY_CRONJOB_EXTERNAL_ENABLED=true` 时，由托管 k3s CronJob 调用内部触发接口并写入 `scheduler_job_run` 幂等台账，Celery Beat 自动关闭进程内每日扫描防止重复执行
 
 ### 流程 C：报表与导出
 
 系统提供两类报表，支持 JSON 和 CSV 导出：
 
 1. **仪表盘（Dashboard）**——实时汇总：员工数、覆盖率、各状态文档/证书/复核/提醒计数、证书状态分布、工作负载图表、流水线步骤、风险行（可下钻到源记录）
-2. **证书覆盖率报表（Reports）**——按部门统计覆盖率、按证书类型统计风险（有效/即将到期/已过期/缺失员工）、按到期月份分布
+2. **证书覆盖率报表（Reports）**——按部门统计覆盖率、按证书类型统计风险（有效/即将到期/已过期）、按到期月份分布
 
 **CSV 导入/导出能力：**
 - 导出：员工、证书类型、持证记录、文件台账、提醒任务、覆盖率报表均支持 CSV 导出
-- 导入：员工支持 CSV 批量导入（UTF-8 BOM / GB18030 编码，中英文字段别名映射，按工号去重）
+- 导入：员工与证书类型均支持 CSV 批量导入（UTF-8 BOM / GB18030 编码，中英文字段别名映射，文件内重复主键校验与行级错误回显）
 
 ## 四、部署拓扑图
 
@@ -352,7 +353,7 @@ flowchart TB
 **环境隔离的关键设计：**
 - **Celery 全链路命名空间隔离**——dev 和 release 用不同的 queue/routing-key/redis-prefix（`config.py` 的 `resolved_*` 派生属性），避免 dev 的任务跑到 release 队列
 - **生产走 Alembic migration**——`auto_create_tables` 默认 False，只有 local 开发显式 opt-in（整改后）
-- **认证过渡态**——`auth_required` 默认 False 不阻塞 CI，真业务上线前切 True + 配网关 OIDC
+- **应用自持 OIDC 与授权中心 PEP**——dev 与 release 均启用 `jxccs-access`（`APP_ID: hr-certflow`），应用自持 `/auth/*` BFF 会话 + Redis 存储 + 授权中心实时 PEP（见 ADR-0001）；未设 `APP_ID` 的纯本地开发回退为固定开发操作人
 - **Probe 任务**——CI/CD 通过 `app.tasks.probe` 验证 worker 环境配置正确（APP_ENV、queue、routing-key）
 
 ## 五、审计与可追溯（横切能力）

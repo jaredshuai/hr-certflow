@@ -52,12 +52,17 @@ def _request_context_to_audit_context(request_context: RequestContext | None) ->
     return AuditContext(**audit_context_kwargs(request_context))
 
 
-def _build_document_read_url(review_task: ReviewTask) -> str | None:
+def _build_document_read_url(
+    review_task: ReviewTask,
+    *,
+    storage: ObjectStorage | None = None,
+) -> str | None:
     document = review_task.document
     if not document:
         return None
     try:
-        return ObjectStorage(get_settings()).create_read_url(
+        resolved_storage = storage or ObjectStorage(get_settings())
+        return resolved_storage.create_read_url(
             bucket=document.storage_bucket,
             key=document.storage_key,
         )
@@ -65,7 +70,12 @@ def _build_document_read_url(review_task: ReviewTask) -> str | None:
         return None
 
 
-def _review_task_to_read(review_task: ReviewTask, *, include_read_url: bool = False) -> ReviewTaskRead:
+def _review_task_to_read(
+    review_task: ReviewTask,
+    *,
+    include_read_url: bool = False,
+    storage: ObjectStorage | None = None,
+) -> ReviewTaskRead:
     document = review_task.document
     ai_result = review_task.ai_result
     return ReviewTaskRead(
@@ -86,7 +96,7 @@ def _review_task_to_read(review_task: ReviewTask, *, include_read_url: bool = Fa
         document_file_size=document.file_size if document else None,
         document_sha256=document.sha256 if document else None,
         document_failure_reason=document.failure_reason if document else None,
-        document_read_url=_build_document_read_url(review_task) if include_read_url else None,
+        document_read_url=_build_document_read_url(review_task, storage=storage) if include_read_url else None,
         ai_output_json=ai_result.output_json if ai_result else None,
         ai_confidence=float(ai_result.confidence) if ai_result and ai_result.confidence is not None else None,
     )
@@ -158,7 +168,8 @@ def list_review_tasks(
     else:
         statement = statement.where(ReviewTask.status.in_([ReviewStatus.PENDING, ReviewStatus.NEEDS_INFO]))
     tasks = list(db.scalars(statement).all())
-    return [_review_task_to_read(task, include_read_url=True) for task in tasks]
+    storage = ObjectStorage(get_settings()) if tasks else None
+    return [_review_task_to_read(task, include_read_url=True, storage=storage) for task in tasks]
 
 
 @router.get(

@@ -1,15 +1,14 @@
 import { Component, type ErrorInfo, type ReactNode } from 'react';
 
-import { errorBoundaryStateFromError } from '@/utils/errorBoundaryState';
+import {
+  errorBoundaryStateFromError,
+  initialErrorBoundaryState,
+  type ErrorBoundaryState,
+} from '@/utils/errorBoundaryState';
 import { reportErrorToGlitchtip } from '@/utils/glitchtip';
 
 interface ErrorBoundaryProps {
   children: ReactNode;
-}
-
-interface ErrorBoundaryState {
-  hasError: boolean;
-  message: string;
 }
 
 /**
@@ -20,7 +19,7 @@ interface ErrorBoundaryState {
  * 这里改用不依赖 antd 的内联样式错误页，即使主题/组件库本身出错也能正常显示。
  */
 export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundaryState> {
-  state: ErrorBoundaryState = { hasError: false, message: '' };
+  state: ErrorBoundaryState = initialErrorBoundaryState;
 
   static getDerivedStateFromError(error: unknown): ErrorBoundaryState {
     // 复用同一份实现，测试覆盖的就是生产行为。

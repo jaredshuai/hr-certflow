@@ -1,17 +1,19 @@
 from __future__ import annotations
 
 from datetime import datetime
-from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict
 
 
+def strip_non_blank(value: str, *, field_label: str) -> str:
+    stripped = value.strip()
+    if not stripped:
+        raise ValueError(f"{field_label} must not be blank")
+    return stripped
+
+
 class ORMModel(BaseModel):
     model_config = ConfigDict(from_attributes=True)
-
-
-class IdResponse(BaseModel):
-    id: UUID
 
 
 class HealthResponse(BaseModel):

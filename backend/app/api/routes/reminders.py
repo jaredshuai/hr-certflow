@@ -140,20 +140,13 @@ def _task_statement_options():
 
 
 def _load_reminder_timeline_audit_logs(db: Session, reminder_task: ReminderTask) -> list[AuditLog]:
+    from app.services.audit import load_audit_logs_for_resources
+
     resource_ids = {str(reminder_task.id), str(reminder_task.employee_certificate_id)}
     if reminder_task.policy_id:
         resource_ids.add(str(reminder_task.policy_id))
 
-    logs = list(
-        db.scalars(
-            select(AuditLog)
-            .where(AuditLog.resource_id.in_(resource_ids))
-            .order_by(AuditLog.created_at.desc())
-            .limit(100)
-        ).all()
-    )
-    logs_by_id = {log.id: log for log in logs}
-    return sorted(logs_by_id.values(), key=lambda log: log.created_at, reverse=True)
+    return load_audit_logs_for_resources(db, resource_ids)
 
 
 def _status_filters(

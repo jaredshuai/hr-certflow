@@ -112,6 +112,9 @@ def _parse_boolean_import(value: str | None, *, default: bool, message: str) -> 
     return parsed
 
 
+MAX_CSV_IMPORT_SIZE_BYTES = 5 * 1024 * 1024
+
+
 def decode_certificate_type_import_csv(content: bytes) -> str:
     try:
         return content.decode("utf-8-sig")
@@ -478,11 +481,18 @@ async def import_certificate_types_csv(
     db: Session = Depends(get_db),
     request_context: RequestContext | None = Depends(get_request_context),
 ) -> CertificateTypeImportResultRead:
-    content = await file.read()
+    content = await file.read(MAX_CSV_IMPORT_SIZE_BYTES + 1)
     if not content:
         raise HTTPException(status_code=400, detail="CSV 文件不能为空")
+    if len(content) > MAX_CSV_IMPORT_SIZE_BYTES:
+        raise HTTPException(status_code=400, detail="CSV 文件不能超过 5MB")
 
-    rows, errors = parse_certificate_type_import_csv(decode_certificate_type_import_csv(content))
+    try:
+        decoded = decode_certificate_type_import_csv(content)
+    except UnicodeDecodeError as exc:
+        raise HTTPException(status_code=400, detail="CSV 文件编码无法识别，请使用 UTF-8 或 GB18030 编码") from exc
+
+    rows, errors = parse_certificate_type_import_csv(decoded)
     if not rows and errors:
         return CertificateTypeImportResultRead(
             total=len(errors),

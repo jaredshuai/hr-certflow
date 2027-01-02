@@ -488,7 +488,7 @@ export default function UploadRecognitionPage() {
                   style={{ width: '100%', height: 560, borderRadius: 8, border: '1px solid var(--cf-border, #d9d9d9)' }}
                 />
               ) : (
-                <Alert type="info" showIcon message="该格式暂不支持预览" description={selectedFile.name} />
+                <Alert type="info" showIcon title="该格式暂不支持预览" description={selectedFile.name} />
               )}
 
               <Divider />
