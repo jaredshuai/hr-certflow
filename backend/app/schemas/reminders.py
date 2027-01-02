@@ -7,7 +7,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from app.domain.enums import FeedbackStatus, ReminderEventType, ReminderTaskStatus
 from app.schemas.certificates import TraceAuditLogRead
-from app.schemas.common import ORMModel
+from app.schemas.common import ORMModel, strip_non_blank
 
 
 class ReminderPolicyBase(BaseModel):
@@ -18,6 +18,11 @@ class ReminderPolicyBase(BaseModel):
     escalation_after_days: int = Field(default=5, ge=1)
     channels: list[str] = Field(default_factory=lambda: ["email"], min_length=1)
     enabled: bool = True
+
+    @field_validator("name")
+    @classmethod
+    def validate_name(cls, value: str) -> str:
+        return strip_non_blank(value, field_label="name")
 
     @field_validator("days_before_expiry")
     @classmethod
@@ -47,6 +52,13 @@ class ReminderPolicyUpdate(BaseModel):
     escalation_after_days: int | None = Field(default=None, ge=1)
     channels: list[str] | None = Field(default=None, min_length=1)
     enabled: bool | None = None
+
+    @field_validator("name")
+    @classmethod
+    def validate_name(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return strip_non_blank(value, field_label="name")
 
     @field_validator("days_before_expiry")
     @classmethod

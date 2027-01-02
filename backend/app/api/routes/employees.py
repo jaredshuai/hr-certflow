@@ -4,9 +4,10 @@ import csv
 from collections.abc import Iterable
 from datetime import UTC, datetime
 from io import StringIO
+from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
+from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
 from fastapi.responses import Response
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
@@ -103,6 +104,9 @@ def _parse_employment_status(value: str | None) -> EmploymentStatus:
     if not status_value:
         raise ValueError("在职状态必须是 ACTIVE、ON_LEAVE、LEFT 或 在职、休假、离职")
     return status_value
+
+
+MAX_CSV_IMPORT_SIZE_BYTES = 5 * 1024 * 1024
 
 
 def decode_employee_import_csv(content: bytes) -> str:
@@ -325,8 +329,8 @@ def build_employee_import_template_csv() -> str:
 @router.get("", response_model=list[EmployeeRead], dependencies=_VIEW_COLLECTION)
 def list_employees(
     db: Session = Depends(get_db),
-    limit: int = 100,
-    offset: int = 0,
+    limit: Annotated[int, Query(ge=1, le=500)] = 100,
+    offset: Annotated[int, Query(ge=0)] = 0,
 ) -> list[Employee]:
     statement = select(Employee).order_by(Employee.created_at.desc()).limit(limit).offset(offset)
     return list(db.scalars(statement).all())
@@ -411,11 +415,18 @@ async def import_employees_csv(
     db: Session = Depends(get_db),
     request_context: RequestContext | None = Depends(get_request_context),
 ) -> EmployeeImportResultRead:
-    content = await file.read()
+    content = await file.read(MAX_CSV_IMPORT_SIZE_BYTES + 1)
     if not content:
         raise HTTPException(status_code=400, detail="CSV 文件不能为空")
+    if len(content) > MAX_CSV_IMPORT_SIZE_BYTES:
+        raise HTTPException(status_code=400, detail="CSV 文件不能超过 5MB")
 
-    rows, errors = parse_employee_import_csv(decode_employee_import_csv(content))
+    try:
+        decoded = decode_employee_import_csv(content)
+    except UnicodeDecodeError as exc:
+        raise HTTPException(status_code=400, detail="CSV 文件编码无法识别，请使用 UTF-8 或 GB18030 编码") from exc
+
+    rows, errors = parse_employee_import_csv(decoded)
     if not rows and errors:
         return EmployeeImportResultRead(total=len(errors), created=0, updated=0, failed=len(errors), errors=errors)
     return import_employee_rows(db, rows, initial_errors=errors, request_context=request_context)

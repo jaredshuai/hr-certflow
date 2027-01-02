@@ -4,11 +4,11 @@ import mimetypes
 from datetime import date, datetime
 from uuid import UUID
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from app.domain.enums import DocumentStatus, ReviewStatus
 from app.schemas.certificates import EmployeeCertificateRead, TraceAuditLogRead
-from app.schemas.common import ORMModel
+from app.schemas.common import ORMModel, strip_non_blank
 
 MAX_UPLOAD_SIZE_BYTES = 20 * 1024 * 1024
 ALLOWED_UPLOAD_CONTENT_TYPES = {
@@ -28,7 +28,11 @@ class UploadIntentCreate(BaseModel):
 
     @model_validator(mode="after")
     def validate_upload_file(self) -> UploadIntentCreate:
-        detected_content_type = self.content_type or mimetypes.guess_type(self.original_filename)[0]
+        self.original_filename = strip_non_blank(self.original_filename, field_label="original_filename")
+        normalized_content_type = (
+            self.content_type.split(";", 1)[0].strip().lower() if self.content_type else None
+        ) or None
+        detected_content_type = normalized_content_type or mimetypes.guess_type(self.original_filename)[0]
         if detected_content_type not in ALLOWED_UPLOAD_CONTENT_TYPES:
             allowed = ", ".join(sorted(ALLOWED_UPLOAD_CONTENT_TYPES))
             raise ValueError(f"content_type must be one of: {allowed}")
@@ -115,6 +119,11 @@ class ReviewApproveItem(BaseModel):
     valid_from: date | None = None
     valid_to: date | None = None
     review_date: date | None = None
+
+    @field_validator("holder_name")
+    @classmethod
+    def validate_holder_name(cls, value: str) -> str:
+        return strip_non_blank(value, field_label="holder_name")
 
 
 class ReviewApproveCreate(BaseModel):

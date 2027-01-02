@@ -45,21 +45,6 @@ def audit_context_kwargs(context: object | None) -> dict[str, Any]:
     }
 
 
-def audit_actor_name(context: object | None) -> str | None:
-    normalized = normalize_request_context(context)
-    return normalized.actor_name if normalized else None
-
-
-def audit_request_id(context: object | None) -> str | None:
-    normalized = normalize_request_context(context)
-    return normalized.request_id if normalized else None
-
-
-def audit_ip_address(context: object | None) -> str | None:
-    normalized = normalize_request_context(context)
-    return normalized.ip_address if normalized else None
-
-
 def _clean_header(value: str | None) -> str | None:
     cleaned = value.strip() if value else ""
     return cleaned or None

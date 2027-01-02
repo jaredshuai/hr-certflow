@@ -59,6 +59,7 @@ from app.services.reminder_service import dispatch_due_reminder_notifications, s
 from app.services.review_service import (
     CertificateValidationError,
     DocumentNotPendingReviewError,
+    add_calendar_months,
 )
 
 
@@ -750,6 +751,7 @@ def test_review_approval_creates_active_certificate_and_replaces_old_one(db_sess
     db_session.add(review_task)
     db_session.flush()
 
+    today = datetime.now(UTC).date()
     decision = approve_review_task(
         review_task.id,
         ReviewApproveCreate(
@@ -759,8 +761,8 @@ def test_review_approval_creates_active_certificate_and_replaces_old_one(db_sess
                     certificate_type_id=certificate_type.id,
                     certificate_no="CERT-NEW",
                     holder_name=employee.name,
-                    issue_date=date(2026, 6, 1),
-                    valid_to=date(2028, 6, 1),
+                    issue_date=today,
+                    valid_to=today + timedelta(days=365),
                 ),
             ],
             expected_updated_at=review_task.updated_at,
@@ -805,6 +807,10 @@ def test_review_approval_derives_valid_to_from_certificate_type_default(
     db_session.add(review_task)
     db_session.flush()
 
+    issue_date = datetime.now(UTC).date()
+    expected_valid_to = add_calendar_months(issue_date, 12)
+    expected_trigger_date = expected_valid_to - timedelta(days=30)
+
     decision = approve_review_task(
         review_task.id,
         ReviewApproveCreate(
@@ -814,7 +820,7 @@ def test_review_approval_derives_valid_to_from_certificate_type_default(
                     certificate_type_id=certificate_type.id,
                     certificate_no="CERT-DEFAULT-VALIDITY",
                     holder_name=employee.name,
-                    issue_date=date(2026, 5, 20),
+                    issue_date=issue_date,
                 ),
             ],
             expected_updated_at=review_task.updated_at,
@@ -824,17 +830,17 @@ def test_review_approval_derives_valid_to_from_certificate_type_default(
     )
 
     assert decision.certificates[0] is not None
-    assert decision.certificates[0].valid_to == date(2027, 5, 20)
+    assert decision.certificates[0].valid_to == expected_valid_to
     assert review_task.decision_payload is not None
     assert review_task.decision_payload["valid_to_derivations"] == [{
         "source": "certificate_type.default_validity_months",
         "base_field": "issue_date",
-        "base_date": "2026-05-20",
+        "base_date": issue_date.isoformat(),
         "months": 12,
-        "valid_to": "2027-05-20",
+        "valid_to": expected_valid_to.isoformat(),
     }]
 
-    created = scan_and_create_reminder_tasks(db_session, today=date(2027, 4, 20))
+    created = scan_and_create_reminder_tasks(db_session, today=expected_trigger_date)
     db_session.flush()
     reminder_task = db_session.scalar(
         select(ReminderTask).where(ReminderTask.employee_certificate_id == decision.certificates[0].id)
@@ -843,7 +849,7 @@ def test_review_approval_derives_valid_to_from_certificate_type_default(
     assert created == 1
     assert reminder_task is not None
     assert reminder_task.policy_id == policy.id
-    assert reminder_task.trigger_date == date(2027, 4, 20)
+    assert reminder_task.trigger_date == expected_trigger_date
     assert reminder_task.status == ReminderTaskStatus.PENDING
 
 

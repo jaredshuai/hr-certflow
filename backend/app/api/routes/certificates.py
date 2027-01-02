@@ -4,9 +4,10 @@ import csv
 from collections.abc import Iterable, Mapping
 from datetime import UTC, date, datetime
 from io import StringIO
+from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import Response
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session, selectinload
@@ -183,8 +184,8 @@ def _load_certificate_export_labels(
 @router.get("", response_model=list[EmployeeCertificateRead], dependencies=_VIEW_COLLECTION)
 def list_employee_certificates(
     db: Session = Depends(get_db),
-    limit: int = 100,
-    offset: int = 0,
+    limit: Annotated[int, Query(ge=1, le=500)] = 100,
+    offset: Annotated[int, Query(ge=0)] = 0,
 ) -> list[EmployeeCertificate]:
     statement = (
         select(EmployeeCertificate)
@@ -276,6 +277,15 @@ def export_employee_certificates_csv(
     )
 
 
+def _review_audit_mentions_certificate(after: object, certificate_id_text: str) -> bool:
+    if not isinstance(after, dict):
+        return False
+    if after.get("certificate_id") == certificate_id_text:
+        return True
+    certificate_ids = after.get("certificate_ids")
+    return isinstance(certificate_ids, list) and certificate_id_text in certificate_ids
+
+
 def _load_certificate_trace_audit_logs(db: Session, certificate: EmployeeCertificate) -> list[AuditLog]:
     from app.services.audit import load_audit_logs_for_resources
 
@@ -296,7 +306,7 @@ def _load_certificate_trace_audit_logs(db: Session, certificate: EmployeeCertifi
             .order_by(AuditLog.created_at.desc())
             .limit(200)
         ).all()
-        if isinstance(log.after, dict) and log.after.get("certificate_id") == certificate_id_text
+        if _review_audit_mentions_certificate(log.after, certificate_id_text)
     ]
     logs_by_id = {log.id: log for log in direct_logs + review_logs}
     return sorted(logs_by_id.values(), key=lambda log: log.created_at, reverse=True)[:100]

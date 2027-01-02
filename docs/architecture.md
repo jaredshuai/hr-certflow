@@ -56,13 +56,19 @@ It must not delegate business state to Dify, Paperless, n8n, or RAGFlow.
 共用同一份前端镜像。前端在 `/me` 401 时优先采用响应体 `detail.loginUrl` 跳转登录，
 没有该字段时回退 `<应用前缀>/auth/login`；不再写死 `/oauth2/start`。
 
-- **业务 PEP**：证书台账读操作（certificates 列表/分页/导出/详情 trace）挂
-  `certificate.view`；证书台账写操作（certificates 创建/更新、上传确认）与复核
-  写操作（reviews approve 与 reject，对称，资源同为 `certificate_review_item`）
-  挂 `certificate.manage`。reviews 列表/trace 与文档台账读/导出、上传意向、
-  上传确认、识别派发/状态也统一挂 `certificate.manage`：集合操作使用
-  `certificate/collection`，详情和变更使用对应 review/document UUID。授权中心
-  显式 deny、撤权和资源 scope 由 SDK 每次请求实时判定。
+- **业务 PEP**：按 `authz/authorization-manifest.json`（v1.3.0）与
+  `backend/app/api/access.py` 覆盖 9 类业务资源与 12 个业务权限点（另含应用入口
+  `app.view`/`app.enter`）：
+  - 证书域：证书台账读操作（list/page/export/trace）挂 `certificate.view`（资源
+    `certificate`）；证书台账写操作与文档台账/上传意向/上传确认/异步识别/状态查询、
+    复核列表/trace/approve/reject 挂 `certificate.manage`。其中集合操作使用
+    `certificate/collection`，单文档使用资源类型 `certificate_document`，单复核任务
+    使用资源类型 `review_task`，单证书使用 `certificate`。
+  - 其余 6 个业务域：人员档案（`employee.view` / `employee.manage`，导出含 PII 从
+    manage）、证书类型（`certificate_type.view` / `certificate_type.manage`）、
+    提醒策略与任务（`reminder.view` / `reminder.manage`）、统计报表（`report.view` /
+    `report.manage`）、工作台看板（`dashboard.view`）、审计日志（`audit.view`）。
+  授权中心显式 deny、撤权和资源 scope 由 SDK 每次请求实时判定。
 - **请求关联 ID（G-HR-07）**：PEP 调用授权中心时，把本次请求认定的请求 ID 作为
   授权中心 `requestId` 透传，用来把应用日志、审计与授权中心的判定记录、403/503
   里的 `requestId` 对上。请求 ID 只做关联、不参与判定；响应头 `X-Request-ID`、
@@ -165,20 +171,22 @@ Input:
 certificate image / PDF / file URL
 ```
 
-Output:
+Output (normalized by `backend/app/services/dify.py` into `certificates[]` + document metadata; single-certificate flat fields remain accepted for backward compatibility):
 
 ```text
-holder_name
-certificate_name
-certificate_no
-issuing_authority
-issue_date
-valid_from
-valid_to
-review_date
+certificates[]:
+  holder_name
+  certificate_name
+  certificate_no
+  issuing_authority
+  issue_date
+  valid_from
+  valid_to
+  review_date
 raw_text
 suspicious_points
 model_name
+confidence
 ```
 
 Dify does not own employee matching, de-duplication, state transitions, reminders, or audit logs.
@@ -203,6 +211,7 @@ PostgreSQL stores the canonical business data:
 - `reminder_event`
 - `feedback`
 - `audit_log`
+- `scheduler_job_run` (idempotency & execution ledger for the optional managed k3s CronJob trigger, Alembic `0010`)
 
 New certificates do not overwrite old certificates. The old record moves to `REPLACED`, `EXPIRED`, or `ARCHIVED`; the new record is inserted as the current active record.
 
@@ -268,15 +277,15 @@ joins that trace only when it is separately configured to emit `traceparent`.
 
 ```text
 HR uploads certificate image/PDF
-    -> FastAPI creates upload intent
-    -> file is stored in S3-compatible object storage
-    -> FastAPI creates certificate_document with PARSING state
-    -> FastAPI invokes Dify workflow
-    -> Dify returns structured JSON
-    -> FastAPI validates business rules
-    -> document moves to PENDING_REVIEW
-    -> HR reviews and confirms
-    -> FastAPI creates employee_certificate with ACTIVE state
+    -> FastAPI creates upload intent (PENDING_UPLOAD)
+    -> browser PUTs file directly to S3-compatible object storage
+    -> FastAPI confirms upload (HEAD + size/type/SHA256 -> UPLOADED)
+    -> FastAPI dispatches async recognition (POST /documents/{id}/recognize-async -> PARSING)
+    -> Celery worker invokes Dify workflow and archives raw response snapshot to OSS
+    -> FastAPI normalizes output into bounded certificates[] schema and creates ReviewTask
+    -> document moves to PENDING_REVIEW (or FAILED with failure_reason on gate/extraction error)
+    -> HR reviews and confirms (POST /reviews/{id}/approve with optimistic concurrency check)
+    -> FastAPI creates employee_certificate(s), derives ACTIVE/EXPIRING/EXPIRED status, and replaces older active records
 ```
 
 AI results are prefill data only. HR review creates the formal certificate record.

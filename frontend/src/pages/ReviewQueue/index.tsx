@@ -7,7 +7,7 @@ import {
   type ActionType,
   type ProColumns,
 } from '@ant-design/pro-components';
-import { Alert, Button, Collapse, DatePicker, Descriptions, Drawer, Empty, Form, Input, Segmented, Select, Space, Timeline, Typography, message as antdMessage } from 'antd';
+import { Alert, Button, Collapse, DatePicker, Descriptions, Drawer, Empty, Form, Input, Segmented, Select, Space, Timeline, Typography } from 'antd';
 import { useEffect, useMemo, useRef, useState } from 'react';
 
 import {
@@ -210,7 +210,7 @@ export default function ReviewQueuePage() {
     for (let i = 0; i < certificateForms.length; i++) {
       const item = certificateForms[i];
       if (!item.employee_id || !item.certificate_type_id || !item.holder_name?.trim()) {
-        antdMessage.warning(`第 ${i + 1} 条证书缺少必填字段（员工、证书类型、持证人）`);
+        message.warning(`第 ${i + 1} 条证书缺少必填字段（员工、证书类型、持证人）`);
         return;
       }
     }

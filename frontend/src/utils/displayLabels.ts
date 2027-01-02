@@ -101,6 +101,7 @@ const auditActionLabels: Record<string, string> = {
   'certificate_document.recognize': '发起证书智能识别',
   'certificate_document.recognize.dispatched': '派发证书智能识别',
   'certificate_document.recognize.failed': '证书智能识别失败',
+  'certificate_document.recognize.timeout': '证书智能识别超时',
   'employee_certificate.create': '创建持证记录',
   'employee_certificate.update': '更新持证记录',
   'employee_certificate.expiry_status.refresh': '按有效期自动更新持证状态',
@@ -151,16 +152,6 @@ export const employmentStatusOptions: Array<{ label: string; value: EmploymentSt
   { label: '离职', value: 'LEFT' },
 ];
 
-export const certificateStatusOptions: Array<{ label: string; value: CertificateStatus }> = [
-  { label: '草稿', value: 'DRAFT' },
-  { label: '待复核', value: 'PENDING_REVIEW' },
-  { label: '有效', value: 'ACTIVE' },
-  { label: '即将到期', value: 'EXPIRING' },
-  { label: '已过期', value: 'EXPIRED' },
-  { label: '已替换', value: 'REPLACED' },
-  { label: '已归档', value: 'ARCHIVED' },
-];
-
 // 有效 / 即将到期 / 已过期由后端按有效期至推算，表单只让 HR 选“生效”。
 // 手工维护只能登记生效（由有效期推导）或归档；已替换只能由新持证记录产生。
 export const certificateStatusFormOptions: Array<{ label: string; value: CertificateStatus }> = [
@@ -178,23 +169,6 @@ export const toCertificateFormStatus = (status: CertificateStatus): CertificateS
   if (status === 'DRAFT' || status === 'PENDING_REVIEW') return undefined;
   return status;
 };
-
-export const reviewStatusOptions: Array<{ label: string; value: ReviewStatus }> = [
-  { label: '待复核', value: 'PENDING' },
-  { label: '已通过', value: 'APPROVED' },
-  { label: '已驳回', value: 'REJECTED' },
-  { label: '需补充', value: 'NEEDS_INFO' },
-];
-
-export const reminderStatusOptions: Array<{ label: string; value: ReminderTaskStatus }> = [
-  { label: '待处理', value: 'PENDING' },
-  { label: '已首次提醒', value: 'FIRST_SENT' },
-  { label: '等待反馈', value: 'WAITING_FEEDBACK' },
-  { label: '已二次提醒', value: 'SECOND_SENT' },
-  { label: '已升级', value: 'ESCALATED' },
-  { label: '已解决', value: 'RESOLVED' },
-  { label: '已关闭', value: 'CLOSED' },
-];
 
 function labelFromMap(value: string | null | undefined, labels: Record<string, string>): string {
   if (!value) return '-';

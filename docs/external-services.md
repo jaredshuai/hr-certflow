@@ -112,21 +112,26 @@ Input contract:
 }
 ```
 
-Expected output contract:
+Expected output contract (multi-certificate `certificates[]` array is canonical in `backend/app/services/dify.py`; single-certificate flat fields remain supported for backward compatibility):
 
 ```json
 {
-  "holder_name": "string | null",
-  "certificate_name": "string | null",
-  "certificate_no": "string | null",
-  "issuing_authority": "string | null",
-  "issue_date": "YYYY-MM-DD | null",
-  "valid_from": "YYYY-MM-DD | null",
-  "valid_to": "YYYY-MM-DD | null",
-  "review_date": "YYYY-MM-DD | null",
-  "raw_text": "string",
+  "certificates": [
+    {
+      "holder_name": "string | null",
+      "certificate_name": "string | null",
+      "certificate_no": "string | null",
+      "issuing_authority": "string | null",
+      "issue_date": "YYYY-MM-DD | null",
+      "valid_from": "YYYY-MM-DD | null",
+      "valid_to": "YYYY-MM-DD | null",
+      "review_date": "YYYY-MM-DD | null"
+    }
+  ],
+  "raw_text": "string | null",
   "suspicious_points": ["string"],
-  "model_name": "string"
+  "model_name": "string | null",
+  "confidence": "number (0..1) | null"
 }
 ```
 

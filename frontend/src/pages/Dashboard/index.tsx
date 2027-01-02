@@ -135,7 +135,7 @@ export default function DashboardPage() {
       <StatisticCard.Group direction="row">
         <StatisticCard
           loading={loading}
-          onClick={() => navigateTo('/certificates?status=EXPIRING')}
+          onClick={() => navigateTo('/certificates?on_roll=true&status=EXPIRING')}
           style={{ cursor: 'pointer' }}
           statistic={{
             title: '即将到期',
@@ -145,7 +145,7 @@ export default function DashboardPage() {
         />
         <StatisticCard
           loading={loading}
-          onClick={() => navigateTo('/certificates?status=EXPIRED')}
+          onClick={() => navigateTo('/certificates?on_roll=true&status=EXPIRED')}
           style={{ cursor: 'pointer' }}
           statistic={{
             title: '已过期',

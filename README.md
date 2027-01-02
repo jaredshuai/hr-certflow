@@ -1,6 +1,6 @@
 # HR CertFlow
 
-HR CertFlow is an HR certificate business management system. The MVP keeps business truth in FastAPI and PostgreSQL, stores certificate files in S3-compatible object storage, uses Dify for multimodal structured extraction, and runs expiry reminders with Celery Beat.
+HR CertFlow is the internal HR certificate lifecycle system of record. It keeps business truth in FastAPI and PostgreSQL, stores certificate files in S3-compatible object storage, uses Dify for multimodal structured extraction, and runs expiry reminders with Celery Beat (or an optional managed k3s CronJob).
 
 ## Architecture
 
@@ -10,11 +10,11 @@ Ant Design Pro frontend
     -> PostgreSQL + Redis
     -> S3-compatible object storage
     -> Dify workflow for certificate extraction
-    -> Celery Beat / worker for reminders
+    -> Celery Beat / worker (or managed k3s CronJob) for reminders
     -> WeCom / Feishu / DingTalk / email notifications
 ```
 
-Paperless-ngx, RAGFlow, n8n, and Temporal are intentionally outside the MVP main path:
+Paperless-ngx, RAGFlow, n8n, and Temporal remain intentionally outside the core product path:
 
 - Paperless-ngx: optional archive/OCR/search layer after the business record is confirmed.
 - RAGFlow: optional future knowledge-base layer for policies, training material, and standards.
@@ -29,9 +29,12 @@ See [docs/release-runbook.md](docs/release-runbook.md) for dev/release promotion
 ## Repository Layout
 
 ```text
-backend/   FastAPI API, SQLAlchemy models, Dify/S3/notification adapters, Celery tasks
-frontend/  Ant Design Pro / Umi Max application shell and HR workflow pages
-docs/      Architecture and operating notes
+backend/      FastAPI API, SQLAlchemy models, Dify/S3/notification adapters, Celery tasks
+frontend/     Ant Design Pro / Umi Max application shell and HR workflow pages
+authz/        Authorization manifest (`authorization-manifest.json`) for jxccs-access PEP
+deploy/       Namespaced Helm chart, dev/release GitOps values, and shared-k3s onboarding input
+scripts/      Smoke, evidence collection, deploy validation, playbook check, and mutation helpers
+docs/         Architecture, north star, gap register, and operating runbooks
 ai-workflows/ Source-controlled workflow definitions exported from Dify
 ```
 
@@ -58,6 +61,9 @@ Frontend checks use Node.js 24 LTS:
 cd frontend
 npm ci
 npm run lint
+npm test
+npx max setup
+npm run type-check
 npm run build
 ```
 
@@ -88,8 +94,8 @@ Smoke targets:
 - API probe: `python scripts/smoke_api_probe.py --namespace <namespace>`, which
   checks the cluster-internal `/_internal/healthz` path through the Kubernetes
   API proxy and falls back to Deployment readiness when proxy access is absent
-- `/api/v1/health` remains session-protected in dev and is not an unauthenticated
-  smoke endpoint.
+- `/api/v1/health` remains session-protected in dev and release (both enable
+  `jxccs-access`) and is not an unauthenticated smoke endpoint.
 - `GET /_internal/metrics` is an optional Prometheus text endpoint. It stays
   unregistered to callers unless `METRICS_ENABLED=true`, and an empty
   `METRICS_ALLOWED_CIDRS` denies every source. The public Ingress does not
@@ -155,9 +161,9 @@ End-to-end release automation is enabled through the platform release Argo CD Ap
 See [docs/shared-k3s-onboarding.md](docs/shared-k3s-onboarding.md) for the full onboarding handoff.
 See [docs/release-runbook.md](docs/release-runbook.md) for the release operating procedure.
 
-## MVP Business Boundary
+## Core Business Boundary
 
-FastAPI owns all business state:
+FastAPI and PostgreSQL own all business state:
 
 - employee identity and employment status
 - certificate type rules
@@ -165,15 +171,11 @@ FastAPI owns all business state:
 - AI extraction review state
 - reminder task state machine
 - HR feedback
-- audit log
+- audit log and scheduler job run ledger
 
-Dify is the shared AI workflow-center target for the MVP. It only returns structured extraction candidates. Its output must be reviewed before creating or updating an `employee_certificate`.
+Dify is the shared AI workflow-center target. It only returns structured extraction candidates. Its output must be reviewed by HR before creating or updating an `employee_certificate`.
 
-## First Implementation Targets
+## Product North Star And Current Gaps
 
-1. Wire SQL migrations for the domain models.
-2. Implement upload intent creation and S3 presigned uploads.
-3. Connect Dify workflow runs and persist raw responses.
-4. Build HR review confirmation into `employee_certificate` creation.
-5. Implement the daily Celery Beat reminder scan.
-6. Add notification providers and audit every state change.
+- See [docs/delivery-north-star.md](docs/delivery-north-star.md) for the complete-product contract.
+- See [docs/delivery-gap-register.md](docs/delivery-gap-register.md) for the active gap checklist and delivery evidence status.
