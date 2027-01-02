@@ -137,6 +137,11 @@ def _audit_context() -> AuditContext:
     return AuditContext(actor_name="HR 管理员", request_id="req-test", ip_address="127.0.0.1")
 
 
+def _future_valid_to(days: int = 365) -> date:
+    """返回相对今日 UTC 日期的未来到期日，避免硬编码年份导致测试随日历推进失效。"""
+    return datetime.now(UTC).date() + timedelta(days=days)
+
+
 def _approve_item(employee: Employee, cert_type: CertificateType, *, valid_to: date | None = None) -> ReviewApproveItem:
     return ReviewApproveItem(
         employee_id=employee.id,
@@ -164,7 +169,7 @@ def test_approve_single_certificate_success(db_session: Session) -> None:
     result = approve_review_task(
         db,
         review_task=review_task,
-        items=[_approve_item(employee, cert_type, valid_to=date(2027, 1, 1))],
+        items=[_approve_item(employee, cert_type, valid_to=_future_valid_to())],
         reviewed_by="HR 管理员",
         notes="OK",
         audit_context=_audit_context(),
@@ -197,8 +202,8 @@ def test_approve_multiple_certificates(db_session: Session) -> None:
         db,
         review_task=review_task,
         items=[
-            _approve_item(employee, cert_type, valid_to=date(2027, 1, 1)),
-            _approve_item(employee, cert_type2, valid_to=date(2027, 1, 1)),
+            _approve_item(employee, cert_type, valid_to=_future_valid_to()),
+            _approve_item(employee, cert_type2, valid_to=_future_valid_to()),
         ],
         reviewed_by="HR 管理员",
         notes=None,
@@ -255,7 +260,7 @@ def test_approve_replaces_old_active_certificate(db_session: Session) -> None:
     result = approve_review_task(
         db,
         review_task=review_task,
-        items=[_approve_item(employee, cert_type, valid_to=date(2027, 1, 1))],
+        items=[_approve_item(employee, cert_type, valid_to=_future_valid_to())],
         reviewed_by="HR 管理员",
         notes=None,
         audit_context=_audit_context(),
@@ -283,7 +288,7 @@ def test_approve_raises_when_review_already_closed(db_session: Session) -> None:
         approve_review_task(
             db,
             review_task=review_task,
-            items=[_approve_item(employee, cert_type, valid_to=date(2027, 1, 1))],
+            items=[_approve_item(employee, cert_type, valid_to=_future_valid_to())],
             reviewed_by="HR 管理员",
             notes=None,
             audit_context=_audit_context(),
@@ -299,7 +304,7 @@ def test_approve_raises_when_document_not_pending_review(db_session: Session) ->
         approve_review_task(
             db,
             review_task=review_task,
-            items=[_approve_item(employee, cert_type, valid_to=date(2027, 1, 1))],
+            items=[_approve_item(employee, cert_type, valid_to=_future_valid_to())],
             reviewed_by="HR 管理员",
             notes=None,
             audit_context=_audit_context(),
@@ -319,7 +324,7 @@ def test_approve_raises_when_certificate_type_not_found(db_session: Session) -> 
         issuing_authority=None,
         issue_date=date(2026, 1, 1),
         valid_from=date(2026, 1, 1),
-        valid_to=date(2027, 1, 1),
+        valid_to=_future_valid_to(),
         review_date=date(2026, 6, 1),
     )
     with pytest.raises(CertificateTypeNotFoundError):
@@ -346,7 +351,7 @@ def test_approve_raises_on_holder_name_mismatch(db_session: Session) -> None:
         issuing_authority=None,
         issue_date=date(2026, 1, 1),
         valid_from=date(2026, 1, 1),
-        valid_to=date(2027, 1, 1),
+        valid_to=_future_valid_to(),
         review_date=date(2026, 6, 1),
     )
     with pytest.raises(CertificateValidationError):
@@ -384,7 +389,7 @@ def test_approve_rolls_back_when_second_certificate_fails(db_session: Session) -
     db.flush()
     review_task, document, _ = _create_pending_review_task(db, employee)
 
-    good_item = _approve_item(employee, cert_type, valid_to=date(2027, 1, 1))
+    good_item = _approve_item(employee, cert_type, valid_to=_future_valid_to())
     bad_item = ReviewApproveItem(
         employee_id=employee2.id,
         certificate_type_id=cert_type.id,
@@ -393,7 +398,7 @@ def test_approve_rolls_back_when_second_certificate_fails(db_session: Session) -
         issuing_authority=None,
         issue_date=date(2026, 1, 1),
         valid_from=date(2026, 1, 1),
-        valid_to=date(2027, 1, 1),
+        valid_to=_future_valid_to(),
         review_date=date(2026, 6, 1),
     )
 
@@ -509,7 +514,7 @@ def test_approve_records_audit_log(db_session: Session) -> None:
     approve_review_task(
         db,
         review_task=review_task,
-        items=[_approve_item(employee, cert_type, valid_to=date(2027, 1, 1))],
+        items=[_approve_item(employee, cert_type, valid_to=_future_valid_to())],
         reviewed_by="HR 管理员",
         notes=None,
         audit_context=_audit_context(),
@@ -565,14 +570,14 @@ def test_trace_reads_certificate_ids_first(db_session: Session) -> None:
         certificate_type_id=cert_type.id,
         holder_name=employee.name,
         status=CertificateStatus.ACTIVE,
-        valid_to=date(2027, 1, 1),
+        valid_to=_future_valid_to(),
     )
     cert_b = EmployeeCertificate(
         employee_id=employee.id,
         certificate_type_id=cert_type2.id,
         holder_name=employee.name,
         status=CertificateStatus.ACTIVE,
-        valid_to=date(2028, 1, 1),
+        valid_to=_future_valid_to(days=730),
     )
     db.add_all([cert_a, cert_b])
     db.flush()
@@ -597,7 +602,7 @@ def test_trace_falls_back_to_certificate_id_for_old_data(db_session: Session) ->
         certificate_type_id=cert_type.id,
         holder_name=employee.name,
         status=CertificateStatus.ACTIVE,
-        valid_to=date(2027, 1, 1),
+        valid_to=_future_valid_to(),
     )
     db.add(cert)
     db.flush()
